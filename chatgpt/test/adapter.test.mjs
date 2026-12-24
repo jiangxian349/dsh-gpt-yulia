@@ -6,6 +6,7 @@ import { toolCatalog, toolResult, userInput } from '../history.js'
 import { describe } from '../rpc.js'
 import { codexCommand, settings } from '../deployment.js'
 import { contextLimits } from '../context.js'
+import { networkControl } from '../network.js'
 
 const model = 'gpt-test'
 const user = (text, ...blocks) => ({ role: 'user', content: [{ type: 'text', text }, ...blocks] })
@@ -609,6 +610,176 @@ function deferred() {
 }
 
 const logout = runtime => runtime.event({ method: 'account/updated', params: { authMode: null } })
+
+test('a rejected refresh invalidates login and cached quota before the next turn, then accepts a new login', async t => {
+  const { runtime, run } = setup(t, 'weekly')
+  assert.equal((await runtime.status(true)).windows[0].remaining, 67)
+  const rpc = runtime.rpc
+  const original = rpc.request.bind(rpc)
+  let rejected = true, reads = 0, starts = 0
+  rpc.request = async (method, ...args) => {
+    if (method === 'thread/start') starts++
+    if (method === 'account/read') {
+      reads++
+      if (rejected) throw Object.assign(Error('401 unauthorized'), { code: 'INVALID_CREDENTIAL' })
+    }
+    return original(method, ...args)
+  }
+  runtime.proxy.diagnose = async () => 'test'
+  const diagnostic = await networkControl(runtime, { action: 'diagnose' })
+  assert.equal(diagnostic.report.layers[2].status, 'error')
+  assert.equal(runtime.authenticated, false)
+  assert.equal(runtime.statusCache, null)
+  await assert.rejects(runtime.status(false), { code: 'INVALID_CREDENTIAL' })
+  assert.equal((await run([user('blocked')])).reason.failure.code, 'INVALID_CREDENTIAL')
+  assert.equal(starts, 0)
+  assert.equal(reads, 3)
+  rejected = false
+  assert.equal((await runtime.status(false)).planType, 'prolite')
+  assert.equal((await run([user('back')])).reason.kind, 'stop')
+  assert.equal(starts, 1)
+})
+
+test('a forced account refresh gates simultaneous cached reads and new turns', async t => {
+  const { runtime, run } = setup(t)
+  await runtime.status(true)
+  const rpc = runtime.rpc
+  const original = rpc.request.bind(rpc)
+  const entered = deferred(), rejected = deferred()
+  let starts = 0
+  rpc.request = async (method, ...args) => {
+    if (method === 'account/read') {
+      entered.resolve()
+      await rejected.promise
+      throw Error('401 unauthorized')
+    }
+    if (method === 'thread/start') starts++
+    return original(method, ...args)
+  }
+  const forced = assert.rejects(runtime.status(true), { code: 'INVALID_CREDENTIAL' })
+  await entered.promise
+  const concurrent = assert.rejects(runtime.status(false), { code: 'INVALID_CREDENTIAL' })
+  const turn = run([user('while checking')])
+  await new Promise(resolve => setImmediate(resolve))
+  rejected.resolve()
+  await Promise.all([forced, concurrent])
+  assert.equal((await turn).reason.failure.code, 'INVALID_CREDENTIAL')
+  assert.equal(starts, 0)
+})
+
+test('invalid credentials from models or quota clear earlier success', async t => {
+  for (const op of ['model/list', 'account/rateLimits/read']) {
+    const { runtime } = setup(t)
+    await runtime.status(true)
+    const rpc = runtime.rpc
+    const original = rpc.request.bind(rpc)
+    rpc.request = async (method, ...args) => {
+      if (method === op) throw Error('401 unauthorized')
+      return original(method, ...args)
+    }
+    await assert.rejects(runtime.status(true), { code: 'INVALID_CREDENTIAL' })
+    assert.equal(runtime.authenticated, false)
+    assert.equal(runtime.statusCache, null)
+  }
+})
+
+test('a login transport error or a port containing 401 never evicts a working session', async t => {
+  const { runtime, run } = setup(t)
+  await runtime.status(true)
+  assert.equal((await run([user('ready')])).reason.kind, 'stop')
+  const epoch = runtime.accountEpoch
+  const session = [...runtime.sessions.values()][0]
+  assert.ok(session)
+  const original = runtime.rpc.request.bind(runtime.rpc)
+  for (const [message, code] of [
+    ['login request timed out', 'TIMEOUT'],
+    ['authentication service connection failed', 'TRANSPORT'],
+    ['login service is starting', 'SERVER'],
+    ['connect ECONNREFUSED 127.0.0.1:64013', 'TRANSPORT'],
+  ]) {
+    runtime.rpc.request = async (method, ...args) => {
+      if (method === 'account/read') throw Error(message)
+      return original(method, ...args)
+    }
+    await assert.rejects(runtime.status(true), error => describe(error).code === code)
+    assert.equal(runtime.authenticated, true)
+    assert.equal(runtime.accountEpoch, epoch)
+    assert.equal([...runtime.sessions.values()][0], session)
+  }
+  for (const text of ['401', 'HTTP 403', 'not logged in', 'authentication failed', 'login required']) {
+    assert.equal(describe(Error(text)).code, 'INVALID_CREDENTIAL')
+  }
+})
+
+test('ready workspace supersedes in-flight pagination and shares one fresh catalog with settings', async t => {
+  const { runtime, adapter } = setup(t)
+  const rpc = await runtime.connect()
+  const original = rpc.request.bind(rpc)
+  const entered = deferred(), late = deferred()
+  let lists = 0
+  rpc.request = async (method, params, ...rest) => {
+    if (method !== 'model/list') return original(method, params, ...rest)
+    if (++lists === 1) return { data: [{ model: 'partial' }], nextCursor: 'next' }
+    if (params.cursor) { entered.resolve(); return late.promise }
+    return { data: [{ model: 'current' }] }
+  }
+  const pending = adapter.listModels()
+  await entered.promise
+  runtime.event({ method: 'account/updated', params: { reason: 'workspaceRoutingReady' } })
+  const refresh = runtime.status(true)
+  late.resolve({ data: [{ model: 'stale' }] })
+  const [listed, status] = await Promise.all([pending, refresh])
+  assert.deepEqual(listed.map(m => m.id), ['current'])
+  assert.deepEqual(status.models, ['current'])
+  assert.deepEqual((await runtime.status(false)).models, ['current'])
+  assert.deepEqual((await adapter.listModels()).map(m => m.id), ['current'])
+  assert.equal(lists, 3)
+})
+
+test('workspace readiness supersedes a stalled quota lookup without waiting for it', { timeout: 3000 }, async t => {
+  const { runtime } = setup(t)
+  const rpc = await runtime.connect()
+  const original = rpc.request.bind(rpc)
+  const entered = deferred(), late = deferred()
+  let ready = false
+  rpc.request = async (method, ...args) => {
+    if (method === 'model/list') return { data: [{ model: ready ? 'current' : 'old' }] }
+    if (method === 'account/rateLimits/read' && !ready) { entered.resolve(); return late.promise }
+    return original(method, ...args)
+  }
+  const pending = runtime.status(true)
+  await entered.promise
+  await runtime.models()
+  ready = true
+  runtime.event({ method: 'account/updated', params: { reason: 'workspaceRoutingReady' } })
+  const result = await pending
+  late.resolve({ rateLimits: { primary: { usedPercent: 99 } } })
+  assert.deepEqual(result.models, ['current'])
+  assert.equal(result.windows[0].remaining, 79)
+  assert.deepEqual((await runtime.status(false)).models, ['current'])
+})
+
+test('a quota authentication rejection wins over a hanging catalog without caching success', { timeout: 3000 }, async t => {
+  const { runtime } = setup(t)
+  await runtime.status(true)
+  const rpc = runtime.rpc
+  const original = rpc.request.bind(rpc)
+  const late = deferred(), entered = deferred()
+  rpc.request = async (method, ...args) => {
+    if (method === 'account/rateLimits/read') {
+      await entered.promise
+      throw Error('401 unauthorized')
+    }
+    if (method === 'model/list') { entered.resolve(); return late.promise }
+    return original(method, ...args)
+  }
+  await assert.rejects(runtime.status(true), { code: 'INVALID_CREDENTIAL' })
+  late.resolve({ data: [{ model: 'stale' }] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(runtime.authenticated, false)
+  assert.equal(runtime.catalog, undefined)
+  assert.equal(runtime.statusCache, null)
+})
 
 test('logout during the first account read prevents starting a turn with the previous identity', async t => {
   const { runtime, run } = setup(t)

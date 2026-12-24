@@ -49,7 +49,7 @@ test('client registers separate slots, displays the badge only for ChatGPT and c
 })
 
 // Mount the actual slot, including children and hooks, without an Electron window.
-async function mount(t, respond, timers = {}) {
+async function mount(t, respond, timers = {}, host = {}) {
   let plugin, panel, cursor, tree, subscribed
   const state = [], cleanups = [], effects = [], actions = []
   const window = {
@@ -90,6 +90,7 @@ async function mount(t, respond, timers = {}) {
     },
   }
   plugin.factory(() => React).apply({
+    get: key => key === 'modelDirectories' ? host.directories : undefined,
     slots: { inject: (_id, fn) => fn(), register(meta, value) { if (meta.name === 'settings.section') panel = value } },
   })
   const render = n => {
@@ -100,7 +101,7 @@ async function mount(t, respond, timers = {}) {
   }
   function draw() {
     cursor = 0
-    tree = render(panel())
+    tree = render(panel({ useSessions: host.useSessions }))
     for (const effect of effects.splice(0)) cleanups.push(effect())
   }
   async function flush() {
@@ -374,6 +375,24 @@ test('a failed login offers a quick switch only when the server reports a route 
   assert.equal(ui.button('切换到 B'), undefined)
 })
 
+test('a rejected model refresh removes the old login diagnostic, quota and plan', async t => {
+  let failed = false
+  const status = { ok: true, planType: 'pro', models: ['Test'], windows: [{ remaining: 83, minutes: 10080 }] }
+  const report = { ok: true, summary: '连接正常', at: Date.now(), layers: [
+    { label: 'ChatGPT 登录状态', detail: '已通过 Codex 登录', status: 'ok' },
+  ] }
+  const ui = await mount(t, (route, body) => {
+    if (route === 'network') return { ok: true, mode: 'inherit', ...(body.action === 'diagnose' ? { status, report } : {}) }
+    return failed ? Response.json({ ok: false, code: 'INVALID_CREDENTIAL', error: '重新登录后刷新' }, { status: 502 }) : status
+  })
+  await ui.click(ui.button('立即诊断'))
+  assert.match(ui.text(), /连接正常.*已通过 Codex 登录.*周额度83%/)
+  failed = true
+  await ui.click(ui.button('刷新模型'))
+  assert.match(ui.text(), /重新登录后刷新/)
+  assert.doesNotMatch(ui.text(), /连接正常|已通过 Codex 登录|周额度83%|ChatGPT Pro/)
+})
+
 test('context panel saves presets, validates a custom value, supports Enter and resets to auto without a reconnect', async t => {
   let current = null, statusCalls = 0
   const ui = await mount(t, (route, body) => {
@@ -425,6 +444,43 @@ test('context panel saves presets, validates a custom value, supports Enter and 
   assert.match(summary(), /自动.*232,560/)
   assert.equal(statusCalls, 1)
   assert.deepEqual(ui.actions.filter(a => a.action === 'context').map(a => a.contextWindow), [512000, 640000, null])
+})
+
+test('context follows the main session model immediately, preserving drafts without querying the server', async t => {
+  const primary = { model: 'gpt-a', advertised: 512000, maximum: 828400, measured: 512000 }
+  const other = { model: 'gpt-b', advertised: 380000, maximum: 380000 }
+  const byModel = { 'gpt-a': primary, 'gpt-b': other }
+  let current = { provider: 'chatgpt-yulia', model: 'gpt-b' }
+  let active = 'main'
+  const host = {
+    useSessions: pick => pick({ byId: {
+      hidden: { id: 'hidden', retainedBy: {} },
+      [active]: { id: active, retainedBy: { mainView: 1 } },
+    } }),
+    directories: { directoryFor(id) {
+      assert.equal(id, active)
+      return { store: { getSnapshot: () => ({ current }), subscribe: () => () => {} } }
+    } },
+  }
+  const ui = await mount(t, () => ({ ok: true, contextSettings: {
+    ...primary, mode: 'manual', contextWindow: 512000, catalogMaximum: 828400, byModel,
+  } }), {}, host)
+  const summary = () => ui.text(ui.find('data-collapsible', 'context'))
+  await ui.expand('context')
+  assert.match(summary(), /手动.*380,000.*gpt-b 最多可用 380,000/)
+  assert.doesNotMatch(summary(), /gpt-a|Codex 回报 512,000/)
+  ui.find('aria-label', '上下文窗口').props.onChange({ target: { value: 'custom' } })
+  await ui.flush()
+  ui.find('aria-label', '自定义上下文窗口').props.onChange({ target: { value: '640K' } })
+  current = { ...current, model: 'gpt-a' }
+  await ui.flush()
+  assert.match(summary(), /手动.*512,000.*gpt-a.*828,400/)
+  active = 'second'
+  current = { ...current, model: 'gpt-b' }
+  await ui.flush()
+  assert.match(summary(), /手动.*380,000.*gpt-b/)
+  assert.equal(ui.find('aria-label', '自定义上下文窗口').props.value, '640K')
+  assert.deepEqual(ui.actions.map(a => a.action), ['read'])
 })
 
 test('the context panel keeps an unsaved draft after a rejected edit and explains an old ceiling', async t => {

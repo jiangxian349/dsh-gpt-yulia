@@ -33,26 +33,35 @@ const proxy = createServer(socket => {
 })
 const sidecar = new IsolatedMihomoSidecar({ isolatedDir: join(root, 'sidecar') })
 const second = new IsolatedMihomoSidecar({ isolatedDir: join(root, 'sidecar') })
+const backups = ['dead1', 'dead2', 'dead3', 'dead4', 'B']
+const measured = []
 const cfg = { mode: 'clash_isolated', isolated: {
   mihomoBinary: binary, clashConfigPath: source, allowSharedFallback: false, node: 'A', disabledNodes: ['blocked'],
+  nodePriority: backups,
 } }
 const write = names => writeFileSync(source, 'proxies:\n' + names.map(name =>
   '  - { name: ' + name + ', type: http, server: 127.0.0.1, port: 1 }\n').join(''))
-const manager = new ProxyManager({ getProxyConfig: () => cfg, deps: {
+const manager = new ProxyManager({ getProxyConfig: () => structuredClone(cfg), deps: {
   sidecar, getClashState: async () => assert.fail('Must not contact shared controller'),
   // Only the external latency measurement is simulated.
-  mihomoRequest: async () => ({ status: 200, json: { delay: 10 } }),
+  mihomoRequest: async (_, path) => {
+    const name = path.split('/')[2]
+    measured.push(name)
+    return name.startsWith('dead') ? { status: 504 } : { status: 200, json: { delay: 10 } }
+  },
 } })
 try {
   proxy.listen(0, '127.0.0.1')
   await once(proxy, 'listening')
-  write(['A', 'B'])
+  write(['A', ...backups])
   const initial = await manager.resolveUpstream()
   assert.equal(initial.activeNode, 'A', initial.error)
   assert.ok((await probeProxyProtocol(initial.upstreamUrl)).ok)
   console.log('PASS isolated Mihomo startup, controller and mixed port', sidecar.version)
   assert.equal(await manager.failover(() => true), true)
+  assert.deepEqual(measured, backups)
   assert.equal((await sidecar.getClashState()).activeNode, 'B')
+  console.log('PASS the real isolated controller selected the fifth backup after four failed probes')
   write(['B', 'C'])
   const sync = () => sidecar.syncConfig({ ...cfg.isolated, preferredNode: 'A', force: true })
   assert.equal((await sync()).activeNode, 'B')

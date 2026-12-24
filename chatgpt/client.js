@@ -55,6 +55,7 @@ window.__ModuleLoader__.load({
         if (!res.ok || !data?.ok) {
           const error = new Error(data?.error || 'DSH 插件接口响应异常（HTTP ' + res.status + '）。')
           error.retryRoute = data?.retryRoute === true
+          error.loginRejected = data?.code === 'INVALID_CREDENTIAL'
           throw error
         }
         return data
@@ -75,9 +76,10 @@ window.__ModuleLoader__.load({
       const request = (async () => {
         try {
           const data = await post('status', { force }, statusController)
-          if (task === request) publish({ data, error: '', at: Date.now() })
+          if (task === request) publish({ data, error: '', loginRejected: false, at: Date.now() })
         } catch (error) {
-          if (task === request) publish({ data: null, error: error.message || '连接失败', retryRoute: error.retryRoute })
+          if (task === request) publish({ data: null, error: error.message || '连接失败',
+            loginRejected: error.loginRejected === true, retryRoute: error.retryRoute })
         } finally {
           if (task === request) {
             task = null
@@ -1030,10 +1032,14 @@ window.__ModuleLoader__.load({
       return match ? Number(match[1].replace(/,/g, '')) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] || 1) : NaN
     }
 
-    function ContextSection({ doc }) {
+    function ContextSection({ doc, selectedModel }) {
       const [draft, setDraft] = React.useState(null)
       const saved = doc.current?.contextSettings ?? doc.info?.contextSettings
-      const { mode, contextWindow, model, advertised, maximum, catalogMaximum, measured } = saved || {}
+      const { mode, contextWindow, catalogMaximum, byModel } = saved || {}
+      const selected = selectedModel && byModel
+        ? (Object.hasOwn(byModel, selectedModel) ? byModel[selectedModel] : { model: selectedModel })
+        : saved
+      const { model, advertised, maximum, measured, source } = selected || {}
       const limit = catalogMaximum ?? 10_000_000
       const presets = [64000, 128000, 200000, 256000, 272000, 400000, 500000, 512000, 800000].filter(n => n <= limit)
       if (catalogMaximum && !presets.includes(catalogMaximum)) presets.push(catalogMaximum)
@@ -1053,7 +1059,8 @@ window.__ModuleLoader__.load({
       }
       const controlStyle = { fontSize: '12px', padding: '5px 8px', borderRadius: '6px', minWidth: 0 }
       const label = mode === 'ceiling' ? '旧版上限' : mode === 'manual' ? '手动' : '自动'
-      const summary = saved ? label + ' · ' + (saved.source === 'estimate' ? '预估 ' : '') + formatTokens(advertised) : '读取设置'
+      const summary = !saved ? '读取设置' : !advertised ? '等待模型信息'
+        : label + ' · ' + (source === 'estimate' ? '预估 ' : '') + formatTokens(advertised)
       let tip = ''
       if (invalid) tip = '请输入 1 至 ' + limit.toLocaleString('en-US') + ' 之间的整数，可使用 K 或 M。'
       else if (choice === 'ceiling') tip = '旧配置只限制 DSH 上限。选择预设或自定义并保存后，Codex 会同步调整。'
@@ -1101,14 +1108,15 @@ window.__ModuleLoader__.load({
                 measured ? ' · Codex 回报 ' + formatTokens(measured) : ''),
               h('div', null, '应用于本插件的所有模型，下次发送消息时更新对话中的上下文条。'),
               choice === 'auto' && h('div', null, '自动模式按模型可用窗口预留 10% 给压缩。'),
-              saved.source === 'estimate' && h('div', null, '尚未读取模型窗口，收到 Codex 回报后会校准。'),
+              !advertised && h('div', null, '当前模型尚未出现在列表中，请刷新模型。'),
+              source === 'estimate' && h('div', null, '尚未读取模型窗口，收到 Codex 回报后会校准。'),
               choice === 'custom' && !invalid && h('div', null, '目标窗口 ' + formatTokens(value))),
             tip && h(NoticeBox, { notice: { kind: invalid ? 'error' : 'warn', text: tip } }),
             doc.contextNotice && h(NoticeBox, { notice: doc.contextNotice })))
     }
 
     // Adapt ChatGPT's owner-only network API to the ACP panel components.
-    function useDoctorController({ data, error, retryRoute, busy: refreshing }) {
+    function useDoctorController({ data, error, retryRoute, loginRejected, busy: refreshing }) {
       const [info, setInfo] = React.useState(null)
       const [loadError, setLoadError] = React.useState('')
       const [slow, setSlow] = React.useState(false)
@@ -1148,8 +1156,16 @@ window.__ModuleLoader__.load({
             setDetailsOpen(true)
             if (next.status || next.report) {
               retireRefresh()
-              publish({ busy: false, data: next.status || null, error: next.status ? '' : next.report.summary, retryRoute: false, at: Date.now() })
+              publish({ busy: false, data: next.status || null, error: next.status ? '' : next.report.summary,
+                loginRejected: next.report?.loginRejected === true, retryRoute: false, at: Date.now() })
             }
+          }
+          // A turn can lose authentication while the badge still holds the
+          // previous quota. On opening settings reconcile the two snapshots.
+          const previous = snapshot.data
+          if (action === 'read' && previous && next.accountEpoch != null && previous.accountEpoch != null &&
+              next.accountEpoch !== previous.accountEpoch && next.sampledAt >= previous.sampledAt) {
+            void refresh(true, true)
           }
           if (change) {
             setEditing(false)
@@ -1224,7 +1240,7 @@ window.__ModuleLoader__.load({
       const notice = (...actions) => actions.includes(result?.action) ? result : null
       const saving = ['policy', 'priority'].includes(action)
       const saveNotice = notice('policy', 'priority')
-      const report = current?.report
+      const report = loginRejected && !current?.report?.loginRejected ? undefined : current?.report
       const connected = data && !error
       const alternate = ((refreshing && slow) || retryRoute) && info?.mode === 'clash_isolated' && !fallbackUsed &&
         nodeOrder.find(name => !nodeMetaByName.get(name)?.active && !disabledSet.has(name))
@@ -1298,9 +1314,28 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function Panel() {
+    // The settings slot is at the root. Follow the main composer's own
+    // directory, including switches made before the first turn or via /model.
+    const mainSession = state => Object.values(state.byId).find(s => s.retainedBy?.mainView > 0)?.id
+    const noSession = () => undefined
+    function useSelectedModel(useSessions = noSession, directories) {
+      const sessionId = useSessions(mainSession)
+      let store
+      if (sessionId && directories) {
+        try { store = directories.directoryFor(sessionId).store }
+        catch { /* The main session may have closed during a tab switch. */ }
+      }
+      const read = () => {
+        const current = store?.getSnapshot().current
+        return current?.provider === 'chatgpt-yulia' ? current.model : undefined
+      }
+      return React.useSyncExternalStore(listener => store?.subscribe(listener) ?? (() => {}), read, read)
+    }
+
+    function Panel({ useSessions, directories }) {
       useMinuteTick()
       const state = useStatus()
+      const selectedModel = useSelectedModel(useSessions, directories)
       const { busy, data, error, at } = state
       const doc = useDoctorController(state)
       const { route, current, proxySettings: ps, loadError: doctorLoadError, reload: loadDoctor } = doc
@@ -1390,7 +1425,7 @@ window.__ModuleLoader__.load({
 
         /* 3. Secondary / verbose sections collapsed by default */
         h('div', { 'data-section': 'collapsibles', style: { display: 'grid', gap: '8px', marginTop: '16px' } },
-          h(ContextSection, { doc }),
+          h(ContextSection, { doc, selectedModel }),
           /* Repair & diagnostic log — hidden by default */
           h(CollapsibleSection, {
             id: 'logs',
@@ -1605,7 +1640,7 @@ window.__ModuleLoader__.load({
         else ensureBadgeStyles()
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'dsh-gpt-yulia-settings', order: 18, label: () => 'ChatGPT 订阅',
-        }, Panel))
+        }, props => h(Panel, { ...props, directories: ctx.get?.('modelDirectories') })))
         const install = scope => {
           const directories = scope.get?.('modelDirectories') ?? ctx.get?.('modelDirectories')
           if (!directories?.directoryFor) return

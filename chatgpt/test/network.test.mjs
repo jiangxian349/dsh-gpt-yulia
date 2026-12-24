@@ -333,6 +333,43 @@ test('settings retry workspace discovery only once and never retry a usage limit
   assert.equal(attempts, 3)
 })
 
+test('failover reaches later priority groups with at most four probes, skipping disabled nodes and stopping on cancellation', async t => {
+  const names = ['A', 'B', 'C', 'D', 'E', 'blocked', 'F', 'G', 'H', 'I', 'J']
+  const config = { proxy: { mode: 'clash_isolated', isolated: { nodePriority: names, disabledNodes: ['blocked'] } } }
+  const rt = new Runtime({}, config)
+  const manager = rt.proxy
+  t.after(() => rt.close())
+  const probed = [], selected = []
+  let active = 0, peak = 0, allowed = true
+  manager.sidecar.ensureStarted = async () => ({ ok: true, port: 12121, activeNode: 'A' })
+  manager.sidecar.getClashState = async () => ({ activeNode: 'A', nodes: [...names].reverse().map(name => ({ name })) })
+  manager.sidecar.selectNode = async name => { selected.push(name); return { ok: true } }
+  manager.measure = async name => {
+    peak = Math.max(peak, ++active)
+    probed.push(name)
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    return name === 'G' ? 1 : name === 'F' ? 90 : null
+  }
+  assert.equal(await manager.failover(() => allowed), true)
+  assert.deepEqual(selected, ['F'])
+  assert.deepEqual(probed, ['B','C','D','E','F','G','H','I'])
+  assert.equal(peak, 4)
+  assert.equal(manager.routeInfo().activeNode, 'F')
+  probed.length = 0
+  manager.measure = async name => { probed.push(name); allowed = false; return null }
+  assert.equal(await manager.failover(() => allowed), false)
+  assert.ok(probed.length <= 4)
+  assert.deepEqual(selected, ['F'])
+  allowed = true
+  manager.measure = async name => {
+    if (name === 'B') rt.config.proxy.isolated.disabledNodes.push('C')
+    return 10
+  }
+  assert.equal(await manager.failover(() => allowed), false)
+  assert.deepEqual(selected, ['F'])
+})
+
 test('automatic failover restores a partially changed selector or stops the unconfirmed core', async t => {
   const rt = new Runtime({}, { proxy: { mode: 'clash_isolated' } })
   const manager = rt.proxy

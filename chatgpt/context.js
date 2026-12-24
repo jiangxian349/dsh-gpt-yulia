@@ -5,6 +5,7 @@ const DEFAULT_WINDOW = 128_000
 export const MAX_WINDOW = 10_000_000
 const valid = n => Number.isSafeInteger(n) && n > 0
 export const validWindow = n => valid(n) && n <= MAX_WINDOW
+export const usableWindow = (n, hint) => validWindow(n) && n <= (hint?.maximum ?? MAX_WINDOW) ? n : undefined
 
 // model/list does not always include window sizes. Use only numeric hints
 // for the exact slugs in this child process's current catalog. The cache
@@ -34,7 +35,9 @@ export function contextLimits(config, reported, maxTokens, hint) {
   // A manual value is the usable DSH window. Codex applies its own model
   // percentage to the raw thread setting. Account for it exactly once.
   const override = manual ? Math.ceil(requested * 100 / (hint?.percent ?? 100)) : undefined
-  const measured = validWindow(reported) ? reported : undefined
+  // A previous thread can predate a reduction in the model's capacity.
+  // An impossible reading must not expand either the UI or the input budget.
+  const measured = usableWindow(reported, hint)
   const physical = manual ? Math.min(requested, measured ?? requested)
     : measured ?? hint?.effective ?? DEFAULT_WINDOW
   // Preserve the old ceiling-only setting for existing installations.

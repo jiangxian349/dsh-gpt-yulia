@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { getClashState, mihomoRequest } from './clash.js'
 import { LocalProxyGateway, parseUpstreamUrl, probeProxyProtocol } from './gateway.js'
 import { IsolatedMihomoSidecar } from './mihomo-sidecar.js'
@@ -331,17 +332,30 @@ export class ProxyManager {
 
   async failover(allowed) {
     const cfg = this.getProxyConfig()
-    if (cfg.mode !== 'clash_isolated' || cfg.isolated?.autoFailover === false || !allowed()) return false
+    if (this.closed || cfg.mode !== 'clash_isolated' || cfg.isolated?.autoFailover === false || !allowed()) return false
+    const options = structuredClone(this.isolatedOptions(cfg))
     const upstream = await this.resolveUpstream({ bypassCache: true })
     if (upstream.source !== 'clash_isolated' || upstream.mode === 'error') return false
-    const priorities = cfg.isolated?.nodePriority || []
-    const rank = n => priorities.includes(n.name) ? priorities.indexOf(n.name) : Infinity
-    const nodes = (await this.isolatedNodes()).filter(n => !n.active).sort((a, b) => rank(a) - rank(b))
-    const candidates = nodes.slice(0, 4)
-    const delays = await Promise.all(candidates.map(n => this.measure(n.name)))
-    const chosen = candidates.map((n, i) => ({ ...n, ms: delays[i] })).filter(n => n.ms != null)
-      .sort((a,b) => rank(a) - rank(b) || a.ms - b.ms)[0]
-    if (!chosen || !allowed()) return false
+    const priorities = new Map((options.nodePriority ?? []).map((name, i) => [name, i]))
+    const rank = n => priorities.get(n.name) ?? Infinity
+    const nodes = (await this.isolatedNodes()).filter(n => !n.active && !n.disabled && n.name !== upstream.activeNode)
+      .sort((a, b) => rank(a) - rank(b))
+    // Four simultaneous probes, not a four-node limit. Do not contact later
+    // batches once we have a reachable candidate or the caller has moved on.
+    const available = () => {
+      if (this.closed || !allowed()) return false
+      const active = this.getProxyConfig()
+      return active.mode === 'clash_isolated' && active.isolated?.autoFailover !== false &&
+        isDeepStrictEqual(this.isolatedOptions(active), options)
+    }
+    let chosen
+    for (let i = 0; i < nodes.length && !chosen; i += 4) {
+      if (!available()) return false
+      const batch = nodes.slice(i, i + 4)
+      const results = await Promise.all(batch.map(async node => ({ ...node, ms: await this.measure(node.name) })))
+      chosen = results.filter(n => n.ms > 0).sort((a, b) => rank(a) - rank(b) || a.ms - b.ms)[0]
+    }
+    if (!chosen || !available()) return false
     if (!(await this.sidecar.selectNode(chosen.name)).ok) {
       // An unconfirmed write may already have changed a nested selector.
       // Never report the previous route unless it can be restored.

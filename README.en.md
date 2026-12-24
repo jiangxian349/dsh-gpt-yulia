@@ -27,6 +27,8 @@ The initial account lookup has a six-second timeout. With both `autoRepair` and 
 
 Switching nodes cancels stale account, model and quota lookups. Active turns and pending tools block changes. The first response timeout remains adjustable when automatic retry is off.
 
+Automatic failover checks eligible backups in priority order, four at a time. If a batch has no reachable nodes it continues to the next batch. A rejected login clears the previous account's model list, quota and temporary threads. Sign in again with `codex login` and refresh the panel. When the workspace becomes ready during discovery, the adapter restarts model pagination from the first page.
+
 The default `inherit` mode preserves the local Codex network settings. Other modes disable system proxy fallback for the plugin's child process. Gateway modes restrict `NO_PROXY` to loopback addresses. If Codex would overwrite the route using proxy settings in `$CODEX_HOME/.env`, the plugin creates a private temporary subdirectory under the original Codex home. It links the login, lock, configuration and instruction files and leaves the original `.env` alone. Other variables from that file must be supplied through the DSH environment. If file symlinks are unavailable or login uses only a keyring, choose `inherit` to avoid this conflict. Normal shutdown removes the temporary directory. Never share residual `dsh-gpt-yulia-*` directories after a forced exit.
 
 Open **Settings → ChatGPT subscription → Context window** (上下文窗口) to select a preset or enter a custom token count. `512000`, `512,000` and `512K` all mean 512,000 tokens. Save and apply after the current generation and tool calls finish. The DSH meter updates on the next message. Restore automatic mode at any time between turns.
@@ -35,7 +37,7 @@ Automatic mode uses the current Codex process's model cache for the first reques
 
 Manual mode sets `contextWindowMode` to `"manual"` and stores the desired usable `contextWindow` in the plugin settings. The adapter accounts for each model's effective percentage when setting `model_context_window` on its temporary threads. It caps the result at the model's known or observed capacity and reserves space for output. Larger histories may increase latency and quota use. A standalone legacy `contextWindow` remains a ceiling on the automatic DSH value. Resetting to automatic removes both keys. The plugin leaves the global Codex configuration unchanged.
 
-On replay the adapter preserves the order of text and images within each message. After a window change the adapter rebuilds threads from DSH history as needed and ignores window estimates from incompatible settings.
+The panel follows the selected GPT model before the first message. Changes apply to newly prepared requests. A prepared request and its tool results keep the original window. On replay the adapter preserves the order of text and images within each message. After a window change it rebuilds threads from DSH history as needed and ignores incompatible estimates or measurements above the current model maximum.
 
 Run `npm test` offline. Use `npm run test:dsh:offline` with an installed DSH runtime and mock Codex. For custom paths set `DSH_LIB` to the unpacked `@deepseek-ai` directory or `DSH_ASAR` to the desktop archive. The archive loader uses Node's module hooks and was tested with Node 24.15.0 on Windows.
 

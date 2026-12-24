@@ -746,8 +746,25 @@ export class IsolatedMihomoSidecar {
     return { ok: true, port: this.port, activeNode: this.activeNode, version: this.version }
   }
 
+  async #initialState(reqFn) {
+    // The listener and /version can be ready while the selector still
+    // contains only DIRECT. Retry read-only snapshots before selecting.
+    // A populated but disabled list must still fail immediately.
+    const controller = this.controller
+    const deadline = Date.now() + 1500
+    let state = await this.getClashState({ reqFn })
+    for (const delay of [40, 80, 160, 320, 500]) {
+      if (state.available && state.nodes.some(n => !n.isSpecial)) break
+      if (!this.isRunning() || this.controller !== controller || Date.now() + delay > deadline) break
+      await sleep(delay)
+      if (!this.isRunning() || this.controller !== controller) return { available: false }
+      state = await this.getClashState({ reqFn })
+    }
+    return state
+  }
+
   async #selectInitialNode({ preferredNode, nodePriority, disabledNodes, reqFn }) {
-    const state = await this.getClashState({ reqFn })
+    const state = await this.#initialState(reqFn)
     if (!state.available) return { ok: false, error: '无法读取独享代理节点。' }
     const blocked = new Set(disabledNodes)
     const eligible = new Set(state.nodes.filter(n => !n.isSpecial && !blocked.has(n.name)).map(n => n.name))
@@ -924,8 +941,11 @@ export class IsolatedMihomoSidecar {
       }
     }
     this.providerGroup = previousGroup
-    if (await reload(previous) && !disabledNodes.includes(original) && (await this.selectNode(original, { reqFn })).ok && await this.#ensureListener()) {
-      return { ok: false, restored: true, error: '新节点不可用，已恢复原配置和节点。' }
+    if (await reload(previous) && !disabledNodes.includes(original)) {
+      const restored = await this.#initialState(reqFn)
+      if (restored.available && (await this.selectNode(original, { reqFn, state: restored })).ok && await this.#ensureListener()) {
+        return { ok: false, restored: true, error: '新节点不可用，已恢复原配置和节点。' }
+      }
     }
     this.lastError = '同步失败且无法确认原节点，已停止独享内核。'
     await this.stop()

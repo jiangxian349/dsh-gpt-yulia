@@ -252,6 +252,44 @@ test('isolated startup requires a verified eligible node, including simultaneous
   } finally { await sidecar.stop() }
 })
 
+test('a live controller can publish a provider selector before its members are ready', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-provider-start-'))
+  const yaml = join(root, 'source.yaml')
+  writeFileSync(yaml, 'proxy-providers:\n  local: { type: file, path: ./cache.yaml }\n')
+  writeFileSync(join(root, 'cache.yaml'), 'proxies: []\n')
+  const group = 'DSH-GPT-Providers'
+  let reads = 0, current = 'DIRECT', member = 'Other'
+  const writes = []
+  const sidecar = new IsolatedMihomoSidecar({ isolatedDir: join(root, 'iso'), deps: {
+    discoverMihomoBinary: () => 'dummy', discoverClashSourceYaml: () => yaml,
+    pickFreePort: async () => 23456, portReady: async () => true, validateConfigFn: async () => ({ ok: true }),
+    spawnFn: () => Object.assign(new EventEmitter(), {
+      exitCode: null, kill() { this.killed = true; this.emit('exit') },
+    }),
+    mihomoRequest: async (_, path, options) => {
+      if (path === '/version') return { status: 200, json: { version: 'test' } }
+      if (path === '/proxies') return { status: 200, json: { proxies: {
+        GLOBAL: { now: current, all: ['DIRECT', group] }, DIRECT: { type: 'Direct' },
+        [group]: { type: 'Selector', now: member, all: ++reads === 1 ? ['DIRECT'] : ['Other', 'Work'] },
+      } } }
+      if (path === '/providers/proxies') return { status: 200, json: { providers: {
+        local: { vehicleType: 'File', proxies: reads < 3 ? [] : ['Other', 'Work'].map(name => ({ name, type: 'Http' })) },
+      } } }
+      writes.push([path, options.body.name])
+      if (path === '/proxies/' + group) member = options.body.name
+      else if (path === '/proxies/GLOBAL') current = options.body.name
+      else throw Error('Unexpected request')
+      return { status: 204 }
+    },
+  } })
+  t.after(async () => { await sidecar.stop(); rmSync(root, { recursive: true, force: true }) })
+  const start = () => sidecar.ensureStarted({ preferredNode: 'Work', disabledNodes: ['Other'] })
+  const results = await Promise.all([start(), start()])
+  assert.ok(results.every(result => result.ok && result.activeNode === 'Work'))
+  assert.deepEqual(writes, [['/proxies/' + group, 'Work'], ['/proxies/GLOBAL', group]])
+  assert.equal(reads, 4)
+})
+
 test('strict isolated mode skips shared discovery, fallback never silently uses a direct port', async () => {
   let lookups = 0
   const config = { mode: 'clash_isolated', isolated: { allowSharedFallback: false } }

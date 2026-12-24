@@ -9,6 +9,7 @@ const plugin = await import(process.env.DSH_GPT_TEST_ENTRY ? pathToFileURL(proce
 
 const offline = process.argv.includes('--offline')
 const settingsFile = resolve('dsh-host-' + randomUUID() + '.local.json')
+let offlineRuntime
 if (offline) {
   process.env.DSH_GPT_LOCAL_FILE = settingsFile
   const mock = fileURLToPath(new URL('./mock-codex.mjs', import.meta.url))
@@ -16,6 +17,7 @@ if (offline) {
   // This script runs in its own Node process. Replace the launch function
   // before the first connection, including when testing an unpacked plugin.
   plugin.Runtime.prototype.open = function () {
+    offlineRuntime = this
     this.launch = async () => ({ file: process.execPath, args: [mock], env: { ...process.env, MOCK_MODE: 'normal' } })
     return open.call(this)
   }
@@ -59,15 +61,53 @@ try {
       assert.equal(selected.config.model, model)
       if (offline) {
         assert.equal(selected.context.contextWindow, i === 0 ? 115200 : 512000)
-        const contextWindow = i === 0 ? 512000 : null
-        const changed = await network.fetch(new Request('http://localhost' + network.path, {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ action: 'context', contextWindow }),
+        const post = (route, body) => route.fetch(new Request('http://localhost' + route.path, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
         }))
+        if (i === 1) {
+          const small = await post(network, { action: 'context', contextWindow: 64000 })
+          assert.equal((await small.json()).contextSettings.advertised, 64000)
+          const send = async handle => {
+            const assembler = new BlockAssembler()
+            for await (const chunk of handle.stream({
+              ...handle.config, sessionId: 'window-change', signal: AbortSignal.timeout(6000),
+              messages: [{ role: 'user', content: [{ type: 'text', text: 'A'.repeat(235000) }] }], tools: [],
+            })) assembler.push(chunk)
+            return assembler.finish
+          }
+          assert.equal((await send(selected)).kind, 'stop')
+          assert.equal(offlineRuntime.lastContext.advertised, 512000)
+          const next = await llm.prepareCall({ provider, model })
+          assert.equal(next.context.contextWindow, 64000)
+          assert.equal((await send(next)).failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+          console.log('PASS prepared 512K request completes, next 64K request rejects the same oversized input')
+        }
+        const contextWindow = i === 0 ? 512000 : null
+        const changed = await post(network, { action: 'context', contextWindow })
         const expected = contextWindow ?? 115200
         assert.equal((await changed.json()).contextSettings.advertised, expected)
         assert.equal((await llm.prepareCall({ provider, model })).context.contextWindow, expected)
         console.log('PASS DSH model context', selected.context.contextWindow, '->', expected)
+        if (i === 0) {
+          const status = routes.get('/api/dsh-gpt-yulia/status')
+          assert.ok((await (await post(status, { force: true })).json()).windows.length)
+          const rpc = offlineRuntime.rpc
+          const request = rpc.request.bind(rpc)
+          rpc.request = async (method, ...args) => {
+            if (method === 'account/read') throw Error('401 unauthorized')
+            return request(method, ...args)
+          }
+          for (const force of [true, false]) {
+            const response = await post(status, { force })
+            assert.equal(response.status, 502)
+            const data = await response.json()
+            assert.equal(data.code, 'INVALID_CREDENTIAL')
+            assert.equal(data.windows, undefined)
+          }
+          const report = await (await post(network, { action: 'diagnose' })).json()
+          assert.equal(report.report.layers[2].status, 'error')
+          console.log('PASS rejected login removes cached quota from DSH status and fails the login diagnostic')
+        }
       }
       console.log('DSH registered', models.length, 'models (load', i + 1, ')')
       if (i === 0) continue

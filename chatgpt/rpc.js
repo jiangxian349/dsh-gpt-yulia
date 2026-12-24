@@ -35,9 +35,12 @@ export function describe(error) {
   let code = 'SERVER'
   if (/context window|context.length|contextWindowExceeded/i.test(message)) code = 'CONTEXT_WINDOW_EXCEEDED'
   else if (/\b429\b|too many requests|(?:rate.?limit|usage.?limit|quota).{0,24}(?:exceeded|exhausted|reached)|rate.limited/i.test(message)) code = 'RATE_LIMIT'
-  else if (/authenticat|unauthorized|401|403|forbidden|login/i.test(message)) code = 'INVALID_CREDENTIAL'
+  // Only an actual rejection should tear down authenticated sessions. A
+  // login endpoint can time out, and a local port can contain "401".
+  else if (/\b(?:401|403|unauthorized|forbidden)\b|not logged in|unauthenticated/i.test(message)) code = 'INVALID_CREDENTIAL'
   else if (/timed out|timeout/i.test(message)) code = 'TIMEOUT'
-  else if (/network|connection|disconnect|socket|stream closed|fetch failed|error sending request|EPIPE|ECONNRESET|ENOTFOUND|thread not found|unknown thread|\b50[234]\b/i.test(message)) code = 'TRANSPORT'
+  else if (/network|connection|disconnect|socket|stream closed|fetch failed|error sending request|EPIPE|ECONNRESET|ECONNREFUSED|ENOTFOUND|thread not found|unknown thread|\b50[234]\b/i.test(message)) code = 'TRANSPORT'
+  else if (/(?:login|authentication) (?:is )?(?:failed|required|expired)|not authenticated|codex login|(?:invalid|expired) (?:access )?token|token (?:has )?expired/i.test(message)) code = 'INVALID_CREDENTIAL'
   else if (/rate.limit|usage.limit|quota/i.test(message)) code = 'RATE_LIMIT'
   else if (/model.*(?:unknown|not found|not supported)/i.test(message)) code = 'UNKNOWN_MODEL'
   else if (/invalid param|invalid request/i.test(message)) code = 'INVALID_REQUEST'
@@ -95,7 +98,7 @@ export class AppServer {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.2.3' },
+      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.2.4' },
       capabilities: { experimentalApi: true },
     }, 8000)
     this.send({ method: 'initialized' })

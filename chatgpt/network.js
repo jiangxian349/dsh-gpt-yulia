@@ -128,12 +128,13 @@ async function diagnose(runtime, repair) {
   const code = status?.quotaError || failure?.code
   add('ChatGPT 额度接口', quota ? 'ok' : code ? 'error' : 'warn',
     quota ? '已读取 ' + quota + ' 个窗口 · 查询共 ' + elapsed + ' ms' : '未获得额度数据' + (code ? ' · ' + code : ''))
-  add('ChatGPT 登录状态', runtime.authenticated ? 'ok' : code === 'INVALID_CREDENTIAL' ? 'error' : 'warn',
-    runtime.authenticated ? '已通过 Codex 登录' : code === 'INVALID_CREDENTIAL' ? '请运行 codex login 重新登录' : '暂时无法确认登录状态')
+  const rejected = code === 'INVALID_CREDENTIAL'
+  add('ChatGPT 登录状态', rejected ? 'error' : runtime.authenticated ? 'ok' : 'warn',
+    rejected ? '请运行 codex login 重新登录' : runtime.authenticated ? '已通过 Codex 登录' : '暂时无法确认登录状态')
   add('Codex 进程与模型', status ? 'ok' : 'error', status ? '运行正常 · ' + status.models.length + ' 个模型' : failure?.message)
   const failed = layers.filter(layer => layer.status !== 'ok')
   const report = {
-    at: Date.now(), ok: !failed.length, layers, actions,
+    at: Date.now(), ok: !failed.length, loginRejected: rejected, layers, actions,
     summary: !failed.length ? '全部 4 层链路检测通过（代理、额度、登录、Codex 进程均正常）' :
       failed.map(layer => layer.label).join('、') + '需要检查，请展开诊断详情。',
   }

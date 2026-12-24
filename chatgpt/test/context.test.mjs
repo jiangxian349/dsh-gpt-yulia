@@ -33,16 +33,135 @@ function fixture(t, initial = {}) {
   const adapter = createAdapter(rt)
   const save = contextWindow => networkControl(rt, { action: 'context', contextWindow })
   const resolve = async (id = model) => (await adapter.prepareCall(PROVIDER, id)).model.context.contextWindow
-  const run = async (messages, options = {}) => {
+  const run = async (messages, options = {}, handle = adapter) => {
     const blocks = []
-    for await (const chunk of adapter.stream({ sessionId: 'context', provider: PROVIDER, model, messages, ...options })) {
+    for await (const chunk of handle.stream({ sessionId: 'context', provider: PROVIDER, model, messages, ...options })) {
       if (chunk.type === 'block-end') blocks.push(chunk.block)
       if (chunk.type === 'finish') return { ...chunk, blocks }
     }
     assert.fail('no finish')
   }
-  return { file, modelCache, rt, reload, save, resolve, run, read: () => JSON.parse(readFileSync(file, 'utf8')) }
+  return { file, modelCache, rt, adapter, reload, save, resolve, run, read: () => JSON.parse(readFileSync(file, 'utf8')) }
 }
+
+test('a prepared request keeps its window in both directions and cannot overwrite a newer measurement', async t => {
+  const { adapter, rt, save, run, resolve } = fixture(t, manual(512000))
+  const big = await adapter.prepareCall(PROVIDER, model)
+  const start = rt.rpc.request.bind(rt.rpc)
+  const sent = []
+  rt.rpc.request = (method, params, ...args) => {
+    if (method === 'thread/start') sent.push(params.config?.model_context_window)
+    return start(method, params, ...args)
+  }
+  await save(64000)
+  const small = await adapter.prepareCall(PROVIDER, model)
+  assert.equal(big.model.context.contextWindow, 512000)
+  assert.equal(small.model.context.contextWindow, 64000)
+  const prompt = [user('A'.repeat(235000))]
+  const first = await run(prompt, {}, big)
+  assert.equal(first.reason.kind, 'stop')
+  assert.equal(first.replayState.response.codexWindow, 512000)
+  assert.equal(rt.lastContext.advertised, 512000)
+  assert.equal(rt.contextSettings().measured, undefined)
+  await save(512000)
+  assert.equal((await run(prompt, {}, small)).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(await resolve(), 512000)
+  assert.deepEqual(sent, [538948, 67369])
+})
+
+test('a late reply from an old window cannot shrink the current window or overwrite its replay value', async t => {
+  const { adapter, rt, save, run } = fixture(t, manual(64000))
+  const small = await adapter.prepareCall(PROVIDER, model)
+  await save(512000)
+  const fresh = await adapter.prepareCall(PROVIDER, model)
+  await run([user('new')], { sessionId: 'fresh' }, fresh)
+  const old = await run([user('older')], { sessionId: 'old' }, small)
+  assert.equal(old.replayState.response.codexWindow, 64000)
+  assert.equal(rt.contextSettings().advertised, 512000)
+  assert.equal(rt.contextSettings().measured, 512000)
+})
+
+test('pending tool results use the original turn budget after a later settings change', async t => {
+  const { adapter, rt, save, run } = fixture(t, manual(512000))
+  const prepared = await adapter.prepareCall(PROVIDER, model)
+  await save(64000)
+  const messages = [user('tool')]
+  const tools = [{ name: 'echo', parameters: { type: 'object', properties: {} } }]
+  const first = await run(messages, { tools }, prepared)
+  const thread = [...rt.sessions.values()][0]
+  const call = first.blocks.find(b => b.type === 'tool-call')
+  messages.push({ role: 'assistant', content: first.blocks },
+    { role: 'tool', source: { callId: call.id }, content: [{ type: 'text', text: 'A'.repeat(235000) }] })
+  assert.equal((await run(messages, { tools })).reason.kind, 'stop')
+  assert.equal([...rt.sessions.values()][0], thread)
+  assert.equal(rt.lastContext.advertised, 512000)
+  assert.equal(rt.contextSettings().advertised, 64000)
+})
+
+test('a stale replay or measured window cannot override a smaller current model maximum', async t => {
+  const { rt, resolve, run } = fixture(t)
+  await resolve()
+  const smaller = { ...hint, maximum: 400000 }
+  rt.windowHints.set(model, smaller)
+  const messages = [user('old'), {
+    role: 'assistant', content: [{ type: 'text', text: 'answer' }],
+    source: { model, provider: PROVIDER, replayState: { response: { codexWindow: 828400 } } },
+  }, user('A'.repeat(1520000))]
+  const original = rt.rpc.request.bind(rt.rpc)
+  let turns = 0
+  rt.rpc.request = (method, ...args) => {
+    if (method === 'turn/start') turns++
+    return original(method, ...args)
+  }
+  assert.ok(rt.limits(model, undefined, messages).input <= smaller.maximum)
+  assert.equal((await run(messages)).reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(turns, 0)
+  rt.windows.set(model, 828400)
+  assert.ok((await resolve()) <= smaller.maximum)
+  assert.ok(rt.limits(model).input <= smaller.maximum)
+})
+
+test('settings reflect the newly prepared model before a message and retain known caps with partial metadata', async t => {
+  const { rt, resolve, save, modelCache } = fixture(t, manual(512000))
+  assert.equal(await resolve('gpt-other'), 380000)
+  const settings = (await networkControl(rt, { action: 'read' })).contextSettings
+  assert.equal(settings.model, 'gpt-other')
+  assert.equal(settings.advertised, 380000)
+  assert.equal(settings.byModel[model].advertised, 512000)
+  assert.equal(settings.byModel['gpt-other'].maximum, 380000)
+  writeFileSync(modelCache, JSON.stringify({ models: [metadata] }))
+  await rt.models(true)
+  assert.equal(rt.contextSettings().catalogMaximum, 828400)
+  await assert.rejects(save(2000000), /上下文窗口/)
+  assert.equal(await resolve('gpt-other'), 512000)
+})
+
+test('a prepared window cannot cross logins or disturb the new account on the same DSH session', async t => {
+  const { adapter, rt, run } = fixture(t, manual(512000))
+  const previous = await adapter.prepareCall(PROVIDER, model)
+  rt.event({ method: 'account/updated', params: { authMode: null } })
+  const current = await adapter.prepareCall(PROVIDER, model)
+  assert.equal((await run([user('current account')], {}, current)).reason.kind, 'stop')
+  const thread = [...rt.sessions.values()][0]
+  assert.equal((await run([user('stale')], {}, previous)).reason.failure.code, 'INVALID_CREDENTIAL')
+  assert.equal(rt.authenticated, true)
+  assert.equal([...rt.sessions.values()][0], thread)
+  assert.ok(!thread.closed)
+  assert.equal(rt.stats.failed, 0)
+  assert.equal(rt.lastFailure, undefined)
+})
+
+test('a newly lowered model maximum constrains previous handles even when the saved preference is larger', async t => {
+  const { adapter, rt, modelCache, run } = fixture(t, manual(512000))
+  const prepared = await adapter.prepareCall(PROVIDER, model)
+  writeFileSync(modelCache, JSON.stringify({ models: [
+    { ...metadata, context_window: 64000, max_context_window: 64000, effective_context_window_percent: 100 },
+  ] }))
+  await rt.models(true)
+  const result = await run([user('A'.repeat(235000))], {}, prepared)
+  assert.equal(result.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(rt.contextSettings().advertised, 64000)
+})
 
 test('cached capacity uses only numeric metadata for exact catalog models, with safe fallbacks', async t => {
   const { modelCache, rt, resolve } = fixture(t)

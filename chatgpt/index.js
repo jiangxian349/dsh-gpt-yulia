@@ -2,7 +2,7 @@ import { settings, launchSpec } from './deployment.js'
 import { ProxyManager } from './proxy/manager.js'
 import { AppServer, cancellable, describe, failure } from './rpc.js'
 import { completedOperations, extractSessionSystemPrompt, fingerprint, imageTarget, isInjectedUserMessage, operationKey, toolCatalog, trailingBatch } from './history.js'
-import { contextLimits, estimateText, historyWindow, modelWindows, validWindow } from './context.js'
+import { contextLimits, estimateText, historyWindow, modelWindows, usableWindow, validWindow } from './context.js'
 import { Conversation } from './conversation.js'
 import { networkControl } from './network.js'
 
@@ -76,6 +76,7 @@ export class Runtime {
   creating = 0
   waiting = new Set()
   accountEpoch = 0
+  workspace = new AbortController()
   history = []
   stats = { completed: 0, failed: 0, cancelled: 0, recoveries: 0, toolSteps: 0, tokens: 0 }
   windows = new Map()
@@ -108,29 +109,48 @@ export class Runtime {
     session.close(error)
   }
 
+  invalidateAccount(error) {
+    this.accountEpoch++
+    this.cancelStatus()
+    for (const waiter of this.waiting) waiter.finish(error)
+    for (const key of this.sessions.keys()) this.drop(key, error)
+    this.authenticated = false
+    this.catalog = undefined
+    this.expires = 0
+    this.statusCache = null
+    this.lastUsage = undefined
+    this.lastContext = undefined
+    this.lastModel = undefined
+    this.lastFailure = undefined
+    this.lastRecovery = undefined
+    this.history = []
+    this.report = undefined
+    for (const key of Object.keys(this.stats)) this.stats[key] = 0
+    this.windows.clear()
+    this.windowHints.clear()
+  }
+
+  // Codex can reject a credential without emitting account/updated. Never
+  // let a late rejection evict a new login or a request on a different route.
+  checkCredentials(error, epoch) {
+    if (epoch !== this.accountEpoch || this.stopped || describe(error).code !== 'INVALID_CREDENTIAL') return
+    const reason = failure('INVALID_CREDENTIAL', 'ChatGPT 登录已失效，请运行 codex login 重新登录后刷新。')
+    this.invalidateAccount(reason)
+    throw reason
+  }
+
   event(event) {
     const { method, params } = event
     if (method === 'account/updated') {
-      this.expires = 0
-      this.statusCache = null
-      if (params?.reason !== 'workspaceRoutingReady') {
-        this.accountEpoch++
-        this.cancelStatus()
-        const error = failure('INVALID_CREDENTIAL', 'Codex 登录状态已更改，请刷新模型和额度后重试。')
-        for (const waiter of this.waiting) waiter.finish(error)
-        for (const key of this.sessions.keys()) this.drop(key, error)
-        this.authenticated = false
+      if (params?.reason === 'workspaceRoutingReady') {
+        // Discovery can finish halfway through model pagination. Restart the
+        // read, including page one, without closing live threads or tools.
+        this.workspace.abort()
+        this.workspace = new AbortController()
+        this.expires = 0
+        this.statusCache = null
         this.catalog = undefined
-        this.lastUsage = undefined
-        this.lastContext = undefined
-        this.lastFailure = undefined
-        this.lastRecovery = undefined
-        this.history = []
-        this.report = undefined
-        for (const key of Object.keys(this.stats)) this.stats[key] = 0
-        this.windows.clear()
-        this.windowHints.clear()
-      }
+      } else this.invalidateAccount(failure('INVALID_CREDENTIAL', 'Codex 登录状态已更改，请刷新模型和额度后重试。'))
     }
     if (method === 'account/rateLimits/updated') this.statusCache = null
     return this.threads.get(params?.threadId)?.receive(event)
@@ -182,7 +202,7 @@ export class Runtime {
   }
 
   async account(rpc, force = false, signal) {
-    if (this.authenticated && !force) return
+    if (this.authenticated && !force && !this.readingAccount) return
     const epoch = this.accountEpoch
     return this.shared('readingAccount', async () => {
       const read = () => cancellable(rpc.request('account/read', { refreshToken: false },
@@ -197,29 +217,47 @@ export class Runtime {
       })
       this.assertAccount(epoch)
       if (signal?.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
-      this.authenticated = account?.type === 'chatgpt'
-      if (!this.authenticated) {
+      if (account?.type !== 'chatgpt') {
         throw failure('INVALID_CREDENTIAL', '请在 Codex 中使用 ChatGPT 帐号登录（codex login），然后刷新。此插件不使用 API Key。')
       }
+      if (!this.authenticated && this.report?.loginRejected) this.report = undefined
+      this.authenticated = true
       return planType(account.planType)
+    }).catch(error => {
+      if (!signal?.aborted && !rpc.closed) this.checkCredentials(error, epoch)
+      throw error
     })
   }
 
   async models(force = false) {
     if (!force && this.expires > Date.now()) return this.catalog
     return this.shared('refreshing', async () => {
+      const epoch = this.accountEpoch
       const read = this.modelRead = new AbortController()
-      try { return await this.fetchModels(read.signal) }
-      finally { if (this.modelRead === read) this.modelRead = null }
+      try {
+        const rpc = await this.connect()
+        this.assertAccount(epoch)
+        const deadline = Date.now() + STATUS_MODELS_MS
+        for (;;) {
+          read.signal.throwIfAborted()
+          const signal = AbortSignal.any([read.signal, this.workspace.signal])
+          try {
+            const models = await this.fetchModels(rpc, epoch, signal, deadline)
+            signal.throwIfAborted()
+            return models
+          } catch (error) {
+            this.assertAccount(epoch)
+            if (read.signal.aborted) throw error
+            if (signal.aborted) continue
+            if (!rpc.closed) this.checkCredentials(error, epoch)
+            throw error
+          }
+        }
+      } finally { if (this.modelRead === read) this.modelRead = null }
     })
   }
 
-  async fetchModels(signal) {
-    const epoch = this.accountEpoch
-    const rpc = await this.connect()
-    this.assertAccount(epoch)
-    signal?.throwIfAborted()
-    const deadline = Date.now() + STATUS_MODELS_MS
+  async fetchModels(rpc, epoch, signal, deadline) {
     const catalog = new Map()
     const seen = new Set()
     let cursor
@@ -227,9 +265,8 @@ export class Runtime {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw failure('TIMEOUT', '读取模型列表超时。')
       const page = await cancellable(rpc.request('model/list', { modelProvider: 'openai', includeHidden: false, cursor }, remaining), signal)
-        .catch(error => { this.assertAccount(epoch); throw error })
       this.assertAccount(epoch)
-      signal?.throwIfAborted()
+      signal.throwIfAborted()
       for (const model of page.data) {
         if (!model.hidden && (model.model || model.id)) catalog.set(model.model || model.id, model)
       }
@@ -240,43 +277,58 @@ export class Runtime {
     if (!catalog.size) throw new Error('Codex 未返回可用模型，请检查 ChatGPT 登录状态。')
     const hints = await modelWindows(this.modelCache, catalog)
     this.assertAccount(epoch)
-    signal?.throwIfAborted()
+    signal.throwIfAborted()
     this.windowHints = hints
     this.catalog = catalog
     this.expires = Date.now() + MODEL_TTL
     return catalog
   }
 
-  limits(model, maxTokens, messages) {
+  windowSnapshot(model) {
+    const { contextWindow, contextWindowMode } = this.config
     const hint = this.windowHints.get(model)
-    const measured = this.windows.get(model)
-    const limits = contextLimits(this.config, measured, maxTokens, hint)
+    const measured = usableWindow(this.windows.get(model), hint)
+    return { model, contextWindow, contextWindowMode, hint, measured, epoch: this.accountEpoch }
+  }
+
+  limits(model, maxTokens, messages, window = this.windowSnapshot(model)) {
+    const { hint, measured } = window
+    const limits = contextLimits(window, measured, maxTokens, hint)
     if (measured || !messages) return limits
     const previous = historyWindow(messages, PROVIDER, model, limits.override)
-    return previous ? contextLimits(this.config, previous, maxTokens, hint) : limits
+    return previous ? contextLimits(window, previous, maxTokens, hint) : limits
+  }
+
+  modelContext(model) {
+    const window = this.windowSnapshot(model)
+    const { hint, measured } = window
+    const { advertised, input } = contextLimits(window, measured, undefined, hint)
+    return {
+      model, advertised, input, measured, maximum: hint?.maximum,
+      source: measured ? 'reported' : hint ? 'catalog' : 'estimate',
+    }
   }
 
   contextSettings() {
     const { contextWindow, contextWindowMode } = this.config
-    const entries = [...(this.catalog?.values() ?? [])]
-    const primary = entries.find(m => m.isDefault) || entries[0]
-    const model = this.lastContext?.model ?? primary?.model ?? primary?.id
-    const hint = this.windowHints.get(model)
-    const measured = this.windows.get(model)
-    const { advertised, input } = this.limits(model)
-    const maxima = entries.map(m => this.windowHints.get(m.model || m.id)?.maximum)
+    const ids = [...(this.catalog?.keys() ?? [])]
+    const primary = ids.find(id => this.catalog.get(id).isDefault) ?? ids[0]
+    const model = ids.includes(this.lastModel) ? this.lastModel : primary ?? this.lastContext?.model
+    // Open sessions can select different models. Only send public IDs and
+    // numeric capacities, never the raw model cache or account metadata.
+    const byModel = Object.fromEntries(ids.map(id => [id, this.modelContext(id)]))
+    const maxima = ids.map(id => byModel[id].maximum).filter(validWindow)
     return {
       mode: contextWindowMode || (contextWindow ? 'ceiling' : 'auto'), contextWindow: contextWindow ?? null,
-      model, advertised, input, measured, maximum: hint?.maximum,
-      catalogMaximum: maxima.length && maxima.every(validWindow) ? Math.max(...maxima) : undefined,
-      source: measured ? 'reported' : hint ? 'catalog' : 'estimate',
+      ...(ids.includes(model) ? byModel[model] : this.modelContext(model)), byModel,
+      catalogMaximum: maxima.length ? Math.max(...maxima) : undefined,
     }
   }
 
   diagnostics() {
     const sessions = [...this.sessions.values()]
     return {
-      route: this.proxy.routeInfo(), sampledAt: Date.now(), contextSettings: this.contextSettings(),
+      route: this.proxy.routeInfo(), sampledAt: Date.now(), accountEpoch: this.accountEpoch, contextSettings: this.contextSettings(),
       runtime: {
         connected: Boolean(this.rpc && !this.rpc.closed && !this.opening),
         checking: this.switching ? 'switch' : this.opening ? 'start' : this.readingAccount ? 'account' :
@@ -297,7 +349,9 @@ export class Runtime {
 
   async status(force) {
     if (this.switching) await this.switching.catch(() => {})
-    if (!force && this.statusCache?.expires > Date.now()) return this.withDiagnostics(this.statusCache.data)
+    if (!force && !this.checking && this.authenticated && this.statusCache?.expires > Date.now()) {
+      return this.withDiagnostics(this.statusCache.data)
+    }
     return this.shared('checking', () => this.checkWithRecovery(force))
   }
 
@@ -359,6 +413,7 @@ export class Runtime {
     try {
       return await this.readStatus(rpc, force, epoch, read.signal)
     } catch (error) {
+      if (error.code === 'INVALID_CREDENTIAL') throw error
       this.assertAccount(epoch)
       if (read.signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
       if (describe(error).code === 'TIMEOUT' && /workspace routing discovery timed out|account\/read/i.test(error.message)) {
@@ -366,41 +421,48 @@ export class Runtime {
       }
       throw error
     } finally {
+      read.abort()
       if (this.statusRead === read) this.statusRead = null
     }
   }
 
   async readStatus(rpc, force, epoch, signal) {
+    const initialCatalog = this.catalog
     const accountPlan = await this.account(rpc, true, signal)
     this.assertAccount(epoch)
     if (signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
     // Once login is confirmed, model discovery and quota are independent.
     // A missing quota cannot hold up the model list for two sequential RPCs.
-    const quota = cancellable(readSubscription(rpc, signal), signal)
-      .then(subscription => ({ subscription }), error => ({ error }))
-    const models = await this.models(force)
-    this.assertAccount(epoch)
+    let models, quota
+    for (let pass = 0; ; pass++) {
+      const scope = AbortSignal.any([signal, this.workspace.signal])
+      const subscription = cancellable(readSubscription(rpc, scope), scope).catch(error => {
+        if (!scope.aborted && !rpc.closed) this.checkCredentials(error, epoch)
+        return { quotaError: describe(error).code, windows: [] }
+      })
+      const refresh = pass === 0 && force && this.catalog === initialCatalog
+      const [catalog, result] = await Promise.all([this.models(refresh), subscription])
+      this.assertAccount(epoch)
+      if (signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
+      if (scope.aborted) {
+        if (pass) throw failure('ABORTED', '工作区已更新，请重新刷新。')
+        continue
+      }
+      models = catalog
+      quota = result
+      break
+    }
     const data = {
-      ok: true, planType: accountPlan, models: [...models.values()].map(m => modelInfo(m).name),
+      ok: true, planType: quota.planType ?? accountPlan, models: [...models.values()].map(m => modelInfo(m).name),
       modelDetails: [...models.values()].map(m => ({
         id: m.model || m.id, name: modelInfo(m).name,
         efforts: (m.supportedReasoningEfforts || []).map(e => e.reasoningEffort),
         defaultEffort: m.defaultReasoningEffort,
       })),
-      warning: '',
-      windows: [],
+      warning: quota.quotaError ? '暂时无法获取订阅额度。' : '',
+      ...(quota.quotaError ? { quotaError: quota.quotaError } : {}),
+      windows: quota.windows,
     }
-    const { subscription, error } = await quota
-    this.assertAccount(epoch)
-    if (subscription) {
-      data.planType = subscription.planType ?? accountPlan
-      data.windows = subscription.windows
-    } else {
-      if (signal.aborted) throw error
-      data.quotaError = describe(error).code
-      data.warning = [data.warning, '暂时无法获取订阅额度。'].filter(Boolean).join(' ')
-    }
-    if (signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
     if (epoch !== this.accountEpoch || rpc.closed) throw failure('INVALID_CREDENTIAL', '连接已更改，请重新刷新。')
     this.statusCache = { data, expires: Date.now() + (data.windows.length ? 60_000 : 5_000) }
     return this.withDiagnostics(data)
@@ -461,7 +523,8 @@ export class Runtime {
     })
   }
 
-  async create(rpc, model, signature, system, tools, signal, budget, override) {
+  async create(rpc, model, signal, request) {
+    const { signature, system, tools, budget, override, window } = request
     const { specs, names } = toolCatalog(tools)
     const overhead = estimateText(system) + estimateText(INSTRUCTIONS) + estimateText(JSON.stringify(specs)) + 128
     if (overhead >= budget) throw failure('CONTEXT_WINDOW_EXCEEDED', '系统指令和工具定义超出可用上下文，已停止发送。')
@@ -481,9 +544,13 @@ export class Runtime {
       throw failure('INVALID_REQUEST', 'Codex 未确认工具隔离或所选模型，请更新 Codex 并刷新模型列表。')
     }
     const session = new Conversation(rpc, threadId, signature, names, this.config.timeout, n => {
-      if (validWindow(n)) this.windows.set(model, n)
+      if (!validWindow(n)) return
+      session.windowConfig.measured = n
+      // A prepared handle can outlive a settings edit. Keep its measurement
+      // on the original thread without shrinking a newly selected window.
+      if (override === this.limits(model).override) this.windows.set(model, n)
     })
-    session.windowConfig = { model, override }
+    session.windowConfig = { ...window }
     session.occupied = overhead
     return session
   }
@@ -491,11 +558,11 @@ export class Runtime {
   async *attempt(key, options, request, state) {
     const { signal, model, purpose = 'main', reasoningEffort } = options
     const rpc = await cancellable(this.connect(), signal)
-    const epoch = state.epoch ??= this.accountEpoch
+    const { epoch } = state
     this.assertAccount(epoch)
     await cancellable(this.account(rpc), signal)
     this.assertAccount(epoch)
-    const { messages, system, signature, tools, budget } = request
+    const { messages, signature, budget } = request
     let session = this.sessions.get(key)
     let delta = session?.extension(messages, signature, PROVIDER)
     let replayed
@@ -505,7 +572,7 @@ export class Runtime {
       try {
         if (this.stopped || signal?.aborted) throw failure('ABORTED', '请求已取消')
         this.assertAccount(epoch)
-        session = await this.create(rpc, model, signature, system, tools, signal, budget, request.override)
+        session = await this.create(rpc, model, signal, request)
       } finally {
         this.creating--
       }
@@ -533,31 +600,42 @@ export class Runtime {
       },
     })
     session.lastUsed = Date.now()
+    state.codexWindow = session.windowConfig.measured
     this.lastContext = {
-      model, purpose, occupied: session.occupied, budget, measured: this.windows.get(model),
+      model, purpose, occupied: session.occupied, budget, measured: state.codexWindow,
       advertised: request.advertised,
     }
     return kind
   }
 
-  async *stream(options) {
+  async *stream(options, preparedWindow) {
     const { signal, sessionId, model, purpose = 'main', reasoningEffort } = options
     const key = sessionId ? JSON.stringify([sessionId, purpose]) : Symbol()
     let retain = false
-    const acquired = !this.locks.has(key)
+    const epoch = preparedWindow?.epoch ?? this.accountEpoch
+    const acquired = epoch === this.accountEpoch && !this.locks.has(key)
     if (acquired) this.locks.add(key)
     try {
+      this.assertAccount(epoch)
       if (!acquired) throw failure('INVALID_REQUEST', '当前 ChatGPT 会话正在生成，请稍后再试。')
       signal?.throwIfAborted()
       const { system, restMessages: messages } = extractSessionSystemPrompt(options.system, options.messages)
-      const { input: budget, advertised, override: requested } = this.limits(model, options.maxTokens, messages)
       const tools = purpose === 'compaction' ? [] : options.tools ?? []
       const batch = trailingBatch(messages)
       const current = this.sessions.get(key)
       const pending = current?.calls
-      // A background catalog refresh can change the effective percentage.
-      // A tool result must still reach the thread that requested it.
-      const override = pending?.size && current.windowConfig?.model === model ? current.windowConfig.override : requested
+      // A result belongs to the original thread even when DSH prepared a
+      // new handle for the tool continuation or refreshed the catalog.
+      let window = pending?.size && current.windowConfig?.model === model
+        ? current.windowConfig : preparedWindow ?? this.windowSnapshot(model)
+      // Pin user preferences at prepare time. A tighter model limit learned
+      // before opening a thread is still a hard bound.
+      const latest = this.windowHints.get(model)
+      if (!pending?.size && latest?.maximum < (window.hint?.maximum ?? Infinity)) {
+        window = { ...window, hint: latest, measured: usableWindow(window.measured, latest) }
+      }
+      const { input: budget, advertised, override } = this.limits(model, options.maxTokens, messages, window)
+      if (purpose === 'main' && !preparedWindow) this.lastModel = model
       const signature = fingerprint([model, system, tools, reasoningEffort, override])
       if (pending?.size && !batch.calls.length && !batch.results.length &&
           current.prefix === fingerprint(messages.slice(0, current.length)) &&
@@ -576,8 +654,8 @@ export class Runtime {
           throw failure('INVALID_REQUEST', '工具调用或结果缺失、重复，或调用 ID、名称、参数不匹配，已停止续接。')
         }
       }
-      const state = { emitted: false }
-      const request = { messages, system, signature, tools, budget, advertised, override }
+      const state = { emitted: false, epoch }
+      const request = { messages, system, signature, tools, budget, advertised, override, window }
       const afterTool = Boolean(pending?.size || batch.results.length || batch.calls.length)
       let kind, recovery
       for (let attempt = 0; ; attempt++) {
@@ -590,6 +668,7 @@ export class Runtime {
         } catch (error) {
           if (state.epoch != null) this.assertAccount(state.epoch)
           const { code } = describe(error)
+          if (code === 'INVALID_CREDENTIAL') this.checkCredentials(error, state.epoch)
           if (this.config.autoRepair === false || attempt || afterTool || state.emitted || this.stopped || signal?.aborted ||
             !['TIMEOUT', 'TRANSPORT'].includes(code) || error.code === 'ENOENT') throw error
           this.drop(key)
@@ -606,16 +685,18 @@ export class Runtime {
       retain = Boolean(sessionId && (purpose === 'main' || kind === 'tool-calls'))
       if (kind === 'tool-calls') this.stats.toolSteps++
       else this.stats.completed++
-      const codexWindow = this.windows.get(model)
+      const { codexWindow } = state
       const response = { codexWindow, ...(override ? { codexWindowOverride: override } : {}) }
       yield { type: 'finish', reason: { kind }, ...(codexWindow ? { replayState: { response } } : {}) }
     } catch (error) {
       const problem = describe(signal?.aborted ? failure('ABORTED', '请求已取消') : error)
-      if (problem.code === 'ABORTED') this.stats.cancelled++
-      else {
-        this.stats.failed++
-        this.lastFailure = { code: problem.code, at: Date.now() }
-        this.log(false, '请求失败 · ' + problem.code)
+      if (epoch === this.accountEpoch) {
+        if (problem.code === 'ABORTED') this.stats.cancelled++
+        else {
+          this.stats.failed++
+          this.lastFailure = { code: problem.code, at: Date.now() }
+          this.log(false, '请求失败 · ' + problem.code)
+        }
       }
       yield { type: 'finish', reason: { kind: problem.code === 'ABORTED' ? 'aborted' : 'error', failure: problem } }
     } finally {
@@ -668,6 +749,25 @@ export class Runtime {
 }
 
 export function createAdapter(runtime) {
+  async function resolve(provider, model, signal) {
+    const epoch = runtime.accountEpoch
+    const catalog = await cancellable(runtime.models(), signal)
+    runtime.assertAccount(epoch)
+    const entry = catalog.get(model)
+    if (!entry) throw failure('UNKNOWN_MODEL', 'Codex 未列出模型 ' + model + '，请刷新 ChatGPT 模型列表。')
+    const efforts = (entry.supportedReasoningEfforts || []).map(e => ({
+      id: e.reasoningEffort, name: e.reasoningEffort, description: e.description || '',
+    }))
+    const defaultEffort = efforts.find(e => e.id === entry.defaultReasoningEffort)?.id
+    const window = runtime.windowSnapshot(model)
+    const info = {
+      ...modelInfo(entry), provider,
+      context: { contextWindow: runtime.limits(model, undefined, undefined, window).advertised },
+      ...(efforts.length ? { reasoning: { efforts, defaultEffort } } : {}),
+    }
+    return { info, window }
+  }
+
   return {
     providerInfo(provider) { return { id: provider, name: NAME, nativeAuth: { env: [], oauth: true } } },
     // Only this adapter knows when a dynamic tool has already been dispatched.
@@ -686,22 +786,12 @@ export function createAdapter(runtime) {
       }
     },
     async resolveModel(provider, model, signal) {
-      const catalog = await cancellable(runtime.models(), signal)
-      const entry = catalog.get(model)
-      if (!entry) throw failure('UNKNOWN_MODEL', 'Codex 未列出模型 ' + model + '，请刷新 ChatGPT 模型列表。')
-      const efforts = (entry.supportedReasoningEfforts || []).map(e => ({
-        id: e.reasoningEffort, name: e.reasoningEffort, description: e.description || '',
-      }))
-      const defaultEffort = efforts.find(e => e.id === entry.defaultReasoningEffort)?.id
-      return {
-        ...modelInfo(entry), provider,
-        context: { contextWindow: runtime.limits(model).advertised },
-        ...(efforts.length ? { reasoning: { efforts, defaultEffort } } : {}),
-      }
+      return (await resolve(provider, model, signal)).info
     },
     async prepareCall(provider, model, signal) {
-      const info = await this.resolveModel(provider, model, signal)
-      return { model: info, stream: options => runtime.stream({ ...options, model }) }
+      const { info, window } = await resolve(provider, model, signal)
+      runtime.lastModel = model
+      return { model: info, stream: options => runtime.stream({ ...options, model }, window) }
     },
     stream(options) { return runtime.stream(options) },
   }
@@ -734,7 +824,7 @@ export function apply(ctx) {
         } catch (error) {
           const { code, message } = describe(error)
           const retryRoute = error.code !== 'ENOENT' && ['TRANSPORT', 'TIMEOUT'].includes(code)
-          return Response.json({ ok: false, error: message, retryRoute }, { status: 502 })
+          return Response.json({ ok: false, code, error: message, retryRoute }, { status: 502 })
         }
       },
     })
