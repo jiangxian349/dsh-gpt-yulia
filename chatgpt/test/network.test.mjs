@@ -590,3 +590,41 @@ test('a concurrent DSH catalog read can finish before cold recovery and a newly 
     rt.locks.clear()
   }
 })
+
+test('late Clash discovery cannot overwrite a confirmed new route or repopulate the old cache', async t => {
+  let config = { mode: 'clash_shared' }, resolveOld, reads = 0
+  const old = new Promise(resolve => { resolveOld = resolve })
+  const manager = new ProxyManager({ getProxyConfig: () => config, deps: {
+    getClashState: async () => ++reads === 1 ? old : { available: true, mixedPort: 9999, activeNode: 'fresh' },
+  } })
+  t.after(() => manager.close())
+  const lookup = manager.resolveUpstream()
+  config = { mode: 'direct' }
+  await manager.applyConfig()
+  resolveOld({ available: true, mixedPort: 9998, activeNode: 'stale' })
+  await lookup
+  assert.equal(manager.routeInfo().activeNode, null)
+  assert.equal(manager.lastResolved.mode, 'direct')
+  config = { mode: 'clash_shared' }
+  assert.equal((await manager.resolveUpstream()).activeNode, 'fresh')
+  assert.equal(reads, 2)
+})
+
+test('a forced Clash refresh supersedes older lookups in the same route generation', async t => {
+  for (const staleFirst of [false, true]) {
+    const resolvers = []
+    const manager = new ProxyManager({ getProxyConfig: () => ({ mode: 'clash_shared' }), deps: {
+      getClashState: () => new Promise(resolve => resolvers.push(resolve)),
+    } })
+    t.after(() => manager.close())
+    const reads = [manager.resolveUpstream(), manager.resolveUpstream({ bypassCache: true })]
+    assert.equal(resolvers.length, 2)
+    for (const i of staleFirst ? [0, 1] : [1, 0]) {
+      resolvers[i]({ available: true, mixedPort: 9998 + i, activeNode: i ? 'new' : 'old' })
+      await reads[i]
+    }
+    assert.equal(manager.routeInfo().activeNode, 'new')
+    assert.equal((await manager.resolveUpstream()).activeNode, 'new')
+    assert.equal(resolvers.length, 2)
+  }
+})

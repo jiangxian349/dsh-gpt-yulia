@@ -50,7 +50,7 @@ try {
     assert.equal(runtime.sessions.size, histories.length)
     assert.equal(runtime.locks.size + runtime.waiting.size + runtime.creating, 0)
     for (const session of runtime.sessions.values()) {
-      assert.equal(session.operations.size + session.calls.size + session.queue.length, 0)
+      assert.equal(session.operations.size + session.calls.size + session.pendingRpc.size + session.queue.length, 0)
     }
   }
   assert.equal(runtime.stats.tokens, 120 * rounds * histories.length)

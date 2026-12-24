@@ -187,8 +187,14 @@ export class Runtime {
     return this.opening
   }
 
-  assertAccount(epoch) {
+  assertAccount(epoch, rpc) {
     if (epoch !== this.accountEpoch) throw failure('INVALID_CREDENTIAL', '登录状态已更改，请刷新后重试。')
+    // A child can exit after its final reply but before the awaiting handler
+    // resumes. Its last snapshot cannot authorize the next child process.
+    if (rpc?.closed) {
+      if (this.stopped) throw failure('ABORTED', '插件已卸载')
+      throw failure('TRANSPORT', 'Codex 连接已断开，请刷新后重试。')
+    }
   }
 
   // Old operations may settle after a new login. Only their own references
@@ -201,8 +207,9 @@ export class Runtime {
   }
 
   async account(rpc, force = false, signal) {
-    if (this.authenticated && !force && !this.readingAccount) return
     const epoch = this.accountEpoch
+    this.assertAccount(epoch, rpc)
+    if (this.authenticated && !force && !this.readingAccount) return
     return this.shared('readingAccount', async () => {
       const read = () => cancellable(rpc.request('account/read', { refreshToken: false },
         force ? STATUS_ACCOUNT_MS : undefined), signal)
@@ -214,7 +221,7 @@ export class Runtime {
             !/workspace routing discovery timed out/i.test(error.message)) throw error
         return read()
       })
-      this.assertAccount(epoch)
+      this.assertAccount(epoch, rpc)
       if (signal?.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
       if (account?.type !== 'chatgpt') {
         throw failure('INVALID_CREDENTIAL', '请在 Codex 中使用 ChatGPT 帐号登录（codex login），然后刷新。此插件不使用 API Key。')
@@ -243,6 +250,7 @@ export class Runtime {
           try {
             const models = await this.fetchModels(rpc, epoch, signal, deadline)
             signal.throwIfAborted()
+            this.assertAccount(epoch, rpc)
             return models
           } catch (error) {
             this.assertAccount(epoch)
@@ -264,7 +272,7 @@ export class Runtime {
       const remaining = deadline - Date.now()
       if (remaining <= 0) throw failure('TIMEOUT', '读取模型列表超时。')
       const page = await cancellable(rpc.request('model/list', { modelProvider: 'openai', includeHidden: false, cursor }, remaining), signal)
-      this.assertAccount(epoch)
+      this.assertAccount(epoch, rpc)
       signal.throwIfAborted()
       for (const model of page.data) {
         if (!model.hidden && (model.model || model.id)) catalog.set(model.model || model.id, model)
@@ -275,7 +283,7 @@ export class Runtime {
     } while (cursor)
     if (!catalog.size) throw new Error('Codex 未返回可用模型，请检查 ChatGPT 登录状态。')
     const hints = await modelWindows(this.modelCache, catalog)
-    this.assertAccount(epoch)
+    this.assertAccount(epoch, rpc)
     signal.throwIfAborted()
     this.windowHints = hints
     this.catalog = catalog
@@ -429,7 +437,7 @@ export class Runtime {
   async readStatus(rpc, force, epoch, signal) {
     const initialCatalog = this.catalog
     const accountPlan = await this.account(rpc, true, signal)
-    this.assertAccount(epoch)
+    this.assertAccount(epoch, rpc)
     if (signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
     // Once login is confirmed, model discovery and quota are independent.
     // A missing quota cannot hold up the model list for two sequential RPCs.
@@ -463,7 +471,7 @@ export class Runtime {
       ...(quota.quotaError ? { quotaError: quota.quotaError } : {}),
       windows: quota.windows,
     }
-    if (epoch !== this.accountEpoch || rpc.closed) throw failure('INVALID_CREDENTIAL', '连接已更改，请重新刷新。')
+    this.assertAccount(epoch, rpc)
     this.statusCache = { data, expires: Date.now() + (data.windows.length ? 60_000 : 5_000) }
     return this.withDiagnostics(data)
   }
@@ -523,11 +531,19 @@ export class Runtime {
     })
   }
 
-  async create(rpc, model, signal, request) {
+  async create(key, rpc, model, signal, request) {
     const { signature, system, tools, budget, override, window, hostTokens } = request
     const { specs, names } = toolCatalog(tools)
     const overhead = estimateText(system) + estimateText(JSON.stringify(specs)) + 128
     if (hostTokens === undefined && overhead >= budget) throw failure('CONTEXT_WINDOW_EXCEEDED', '系统指令和工具定义超出可用上下文，已停止发送。')
+    // On cancellation or timeout a thread can still be created. Let replies
+    // from the same stdout batch register their owners before cleaning up.
+    const releaseLate = result => {
+      const id = result?.thread?.id
+      if (typeof id === 'string' && id) setImmediate(() => {
+        if (!rpc.closed && !this.threads.has(id)) rpc.unsubscribe(id)
+      })
+    }
     const opening = rpc.request('thread/start', {
       model, modelProvider: 'openai', ephemeral: true, environments: [],
       // A personal Codex auto-compaction trigger can replace DSH history
@@ -541,12 +557,20 @@ export class Runtime {
       // must stay blank, even when Codex has personal instructions on disk.
       isolatedDynamicTools: true, dynamicTools: specs, baseInstructions: '',
       developerInstructions: system,
-    })
+    }, undefined, releaseLate)
     const result = await cancellable(opening, signal).catch(error => {
-      if (signal?.aborted) void opening.then(r => rpc.unsubscribe(r.thread.id), () => {})
+      if (signal?.aborted) void opening.then(releaseLate, () => {})
       throw error
     })
-    const threadId = result.thread.id
+    const threadId = result?.thread?.id
+    if (typeof threadId !== 'string' || !threadId || this.threads.has(threadId)) {
+      throw failure('INVALID_RESPONSE', 'Codex 返回了无效或重复的线程 ID。')
+    }
+    if (result.instructionSources != null &&
+        (!Array.isArray(result.instructionSources) || result.instructionSources.length)) {
+      rpc.unsubscribe(threadId)
+      throw failure('INVALID_REQUEST', 'Codex 仍加载了额外的指令文件，已停止发送 DSH 对话。请检查 Codex 版本和指令配置。')
+    }
     if (result.isolatedDynamicTools !== true || result.modelProvider !== 'openai' || result.model !== model) {
       rpc.unsubscribe(threadId)
       throw failure('INVALID_REQUEST', 'Codex 未确认工具隔离或所选模型，请更新 Codex 并刷新模型列表。')
@@ -560,6 +584,10 @@ export class Runtime {
     })
     session.windowConfig = { ...window }
     session.occupied = overhead
+    // Claim both keys without yielding between the duplicate check and
+    // registration, even if two thread/start replies arrived together.
+    this.sessions.set(key, session)
+    this.threads.set(threadId, session)
     return session
   }
 
@@ -567,9 +595,9 @@ export class Runtime {
     const { signal, model, purpose = 'main', reasoningEffort } = options
     const rpc = await cancellable(this.connect(), signal)
     const { epoch } = state
-    this.assertAccount(epoch)
+    this.assertAccount(epoch, rpc)
     await cancellable(this.account(rpc), signal)
-    this.assertAccount(epoch)
+    this.assertAccount(epoch, rpc)
     const { messages, signature, budget } = request
     let session = this.sessions.get(key)
     let delta = session?.extension(messages, signature, PROVIDER)
@@ -579,18 +607,14 @@ export class Runtime {
       await this.reserveThread(signal)
       try {
         if (this.stopped || signal?.aborted) throw failure('ABORTED', '请求已取消')
-        this.assertAccount(epoch)
-        session = await this.create(rpc, model, signal, request)
+        this.assertAccount(epoch, rpc)
+        session = await this.create(key, rpc, model, signal, request)
       } finally {
         this.creating--
       }
-      if (rpc.closed || this.stopped || signal?.aborted || epoch !== this.accountEpoch) {
-        session.close()
-        if (epoch !== this.accountEpoch) throw failure('INVALID_CREDENTIAL', '登录状态已更改，请重试。')
-        throw failure('ABORTED', '会话已结束')
-      }
-      this.sessions.set(key, session)
-      this.threads.set(session.threadId, session)
+      this.assertAccount(epoch, rpc)
+      if (this.stopped || signal?.aborted) throw failure('ABORTED', '会话已结束')
+      if (session.closed) throw session.closed
       if (purpose === 'main') {
         const completed = completedOperations(messages)
         if (completed.size) replayed = completed

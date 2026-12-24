@@ -131,6 +131,7 @@ async function verify(requests, rpc) {
     if (method === 'thread/start') {
       const started = await rpc.request(method, params)
       assert.equal(started.isolatedDynamicTools, true)
+      assert.deepEqual(started.instructionSources, [])
       threadId = started.thread.id
     } else if (method === 'turn/start') {
       let finish

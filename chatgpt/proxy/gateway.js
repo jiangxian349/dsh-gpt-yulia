@@ -35,11 +35,13 @@ export function parseUpstreamUrl(raw = '') {
     return { ok: false, error: '代理地址不能为空' }
   }
   const normalized = trimmed.includes('://') ? trimmed : `http://${trimmed}`
-  let parsed
+  let parsed, username, password
   try {
     parsed = new URL(normalized)
+    username = decodeURIComponent(parsed.username)
+    password = decodeURIComponent(parsed.password)
   } catch {
-    return { ok: false, error: `代理地址格式无效：${trimmed}` }
+    return { ok: false, error: '代理地址或凭据编码无效。' }
   }
   if (!SUPPORTED_PROTOCOLS.has(parsed.protocol)) {
     return { ok: false, error: `不支持的代理协议「${parsed.protocol.replace(/:$/, '')}」，仅支持 http / https / socks5` }
@@ -48,15 +50,13 @@ export function parseUpstreamUrl(raw = '') {
   const defaultPort = parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : 1080
   const port = Number(parsed.port || defaultPort)
   if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
-    return { ok: false, error: `代理端口无效：${trimmed}` }
+    return { ok: false, error: '代理端口无效。' }
   }
   const protocol = parsed.protocol === 'http:'
     ? 'http'
     : parsed.protocol === 'https:'
       ? 'https'
       : 'socks5'
-  const username = parsed.username ? decodeURIComponent(parsed.username) : ''
-  const password = parsed.password ? decodeURIComponent(parsed.password) : ''
   const hasAuth = Boolean(username || password)
   const hostPart = host.includes(':') ? `[${host}]` : host
   const maskedUrl = `${protocol}://${hasAuth ? '***@' : ''}${hostPart}:${port}`
@@ -77,28 +77,17 @@ export function parseUpstreamUrl(raw = '') {
 /** Mask any user:pass credentials inside a proxy URL for safe logging/UI display. */
 export function maskProxyUrl(raw = '') {
   const parsed = parseUpstreamUrl(raw)
-  return parsed.ok ? parsed.maskedUrl : String(raw || '').replace(/\/\/[^/@\s]+@/, '//***@')
+  return parsed.ok ? parsed.maskedUrl : ''
 }
 
-function parseHostPort(authority = '', defaultPort = 443) {
-  const raw = String(authority || '').trim()
-  if (!raw) return { host: '', port: 0 }
-  if (raw.startsWith('[')) {
-    const end = raw.indexOf(']')
-    if (end > 0) {
-      const host = raw.slice(1, end)
-      const rest = raw.slice(end + 1)
-      const port = rest.startsWith(':') ? Number(rest.slice(1)) : defaultPort
-      return { host, port: Number.isInteger(port) && port > 0 ? port : defaultPort }
-    }
-  }
-  const lastColon = raw.lastIndexOf(':')
-  if (lastColon > 0) {
-    const host = raw.slice(0, lastColon)
-    const port = Number(raw.slice(lastColon + 1))
-    if (Number.isInteger(port) && port > 0) return { host, port }
-  }
-  return { host: raw, port: defaultPort }
+function parseHostPort(authority) {
+  // CONNECT uses authority form. Reject invalid ports before the SOCKS
+  // encoder or the HTTP client can reinterpret them.
+  if (!authority || /[\s/@?#\\]/.test(authority) || authority.endsWith(':')) return {}
+  try {
+    const url = new URL('https://' + authority)
+    return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 443) }
+  } catch { return {} }
 }
 
 function encodeIpv6(addr) {
@@ -140,13 +129,14 @@ export function connectViaSocks5({
   password = '',
   targetHost,
   targetPort,
+  signal,
   timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
 }) {
   return new Promise((resolve, reject) => {
     let settled = false
     let stage = 'greeting'
     let buf = Buffer.alloc(0)
-    const socket = net.connect({ host: proxyHost, port: proxyPort })
+    const socket = net.connect({ host: proxyHost, port: proxyPort, signal })
     const timer = setTimeout(() => {
       fail(new Error(`SOCKS5 代理握手超时（${proxyHost}:${proxyPort}）`))
     }, timeoutMs)
@@ -426,6 +416,7 @@ export class LocalProxyGateway {
     this.server = null
     this.port = 0
     this.activeTunnels = new Set()
+    this.pendingForwards = new Set()
     this.clients = new Set()
     this.generation = 0
     this.metrics = {
@@ -501,9 +492,31 @@ export class LocalProxyGateway {
     }
   }
 
-  /** Immediately terminate all open non-loopback tunnels so new requests route to the updated upstream. */
+  // Own a request from route lookup until the HTTP response finishes or the
+  // CONNECT handshake hands its sockets to activeTunnels.
+  #trackPending(client, targetHost) {
+    const controller = new AbortController()
+    const release = () => {
+      this.pendingForwards.delete(entry)
+      client.removeListener('close', abort)
+    }
+    const abort = () => {
+      release()
+      controller.abort()
+    }
+    const entry = {
+      loopback: isLoopbackHost(targetHost),
+      cancel() { abort(); client.destroy() },
+    }
+    this.pendingForwards.add(entry)
+    client.once('close', abort)
+    return { signal: controller.signal, release }
+  }
+
+  /** Terminate remote requests and tunnels while preserving loopback traffic. */
   resetActiveTunnels(reason = '') {
     this.generation++
+    for (const pending of this.pendingForwards) if (!pending.loopback) pending.cancel()
     let dropped = 0
     for (const entry of [...this.activeTunnels]) {
       if (entry.loopback) continue
@@ -536,6 +549,7 @@ export class LocalProxyGateway {
   async #close() {
     if (this.starting) await this.starting.catch(() => {})
     this.generation++
+    for (const pending of this.pendingForwards) pending.cancel()
     for (const entry of [...this.activeTunnels]) {
       try { entry.clientSocket.destroy() } catch { /* ignore */ }
       try { entry.upstreamSocket.destroy() } catch { /* ignore */ }
@@ -599,10 +613,10 @@ export class LocalProxyGateway {
     }
   }
 
-  #openUpstreamConnect(route, targetHost, targetPort) {
+  #openUpstreamConnect(route, targetHost, targetPort, signal) {
     return new Promise((resolve, reject) => {
       if (route.mode === 'direct') {
-        const sock = net.connect({ host: targetHost, port: targetPort })
+        const sock = net.connect({ host: targetHost, port: targetPort, signal })
         const timer = setTimeout(() => { sock.destroy(); reject(new Error(`直连 ${targetHost}:${targetPort} 超时`)) }, this.connectTimeoutMs)
         timer.unref?.()
         sock.once('connect', () => { clearTimeout(timer); resolve({ socket: sock, head: null }) })
@@ -617,6 +631,7 @@ export class LocalProxyGateway {
           password: route.upstream.password,
           targetHost,
           targetPort,
+          signal,
           timeoutMs: this.connectTimeoutMs,
         }).then((socket) => resolve({ socket, head: null }), reject)
         return
@@ -629,7 +644,7 @@ export class LocalProxyGateway {
         headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
       }
       const transport = route.mode === 'https' ? https : http
-      const upReq = transport.request({ host, port, method: 'CONNECT', path: authority, headers })
+      const upReq = transport.request({ host, port, method: 'CONNECT', path: authority, headers, signal })
       upReq.setTimeout(this.connectTimeoutMs, () => {
         upReq.destroy(new Error(`上游代理 ${host}:${port} 建连超时`))
       })
@@ -647,7 +662,6 @@ export class LocalProxyGateway {
   }
 
   async #handleConnect(req, clientSocket, head) {
-    const generation = this.generation
     this.metrics.totalRequests += 1
     if (!this.#isAuthorized(req)) {
       if (clientSocket.writable) {
@@ -659,21 +673,23 @@ export class LocalProxyGateway {
     if (head && head.length > 0) {
       clientSocket.unshift(head)
     }
-    const { host: targetHost, port: targetPort } = parseHostPort(req.url, 443)
+    const { host: targetHost, port: targetPort } = parseHostPort(req.url)
     const targetDesc = `${targetHost}:${targetPort}`
     if (!targetHost || !targetPort) {
       if (clientSocket.writable) clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
       return
     }
+    const { signal, release } = this.#trackPending(clientSocket, targetHost)
     let route
     try {
       route = await this.#resolveRoute(targetHost, targetPort, 'CONNECT')
     } catch (err) {
+      if (signal.aborted) return
       this.#recordFailure(targetDesc, err)
       if (clientSocket.writable) clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
       return
     }
-    if (clientSocket.destroyed || (!route.loopback && generation !== this.generation)) return clientSocket.destroy()
+    if (clientSocket.destroyed || signal.aborted) return
     if (route.mode === 'error') {
       this.#recordFailure(targetDesc, new Error(route.error))
       if (clientSocket.writable) clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
@@ -681,13 +697,15 @@ export class LocalProxyGateway {
     }
     let upstream
     try {
-      upstream = await this.#openUpstreamConnect(route, targetHost, targetPort)
+      upstream = await this.#openUpstreamConnect(route, targetHost, targetPort, signal)
     } catch (err) {
+      if (signal.aborted) return
       this.#recordFailure(targetDesc, err)
       if (clientSocket.writable) clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
       return
     }
-    if (clientSocket.destroyed || !clientSocket.writable || (!route.loopback && generation !== this.generation)) {
+    release()
+    if (clientSocket.destroyed || !clientSocket.writable || signal.aborted) {
       upstream.socket.destroy()
       clientSocket.destroy()
       return
@@ -722,106 +740,63 @@ export class LocalProxyGateway {
       res.end('Bad Request')
       return
     }
-    const targetHost = targetUrl.hostname
-    const targetPort = Number(targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80))
+    const targetHost = targetUrl.hostname.replace(/^\[|\]$/g, '')
+    const secure = targetUrl.protocol === 'https:'
+    const targetPort = Number(targetUrl.port || (secure ? 443 : 80))
     const targetDesc = `${targetHost}:${targetPort}`
-    let route
-    try {
-      route = await this.#resolveRoute(targetHost, targetPort, req.method || 'GET')
-    } catch (err) {
+    const { signal, release } = this.#trackPending(res, targetHost)
+    res.once('finish', release)
+    const fail = err => {
+      if (signal.aborted || res.destroyed || res.writableEnded) return
       this.#recordFailure(targetDesc, err)
+      if (res.headersSent) return res.destroy()
       res.writeHead(502)
       res.end('Bad Gateway')
-      return
-    }
-    if (route.mode === 'error') {
-      this.#recordFailure(targetDesc, new Error(route.error))
-      res.writeHead(502)
-      res.end(route.error)
-      return
     }
 
-    const headers = { ...req.headers }
-    delete headers['proxy-authorization']
-    delete headers['proxy-connection']
+    try {
+      const route = await this.#resolveRoute(targetHost, targetPort, req.method || 'GET')
+      if (signal.aborted || res.destroyed) return
+      if (route.mode === 'error') return fail(new Error(route.error))
 
-    if (route.mode === 'http' || route.mode === 'https') {
-      const { host, port, username, password, hasAuth } = route.upstream
-      if (hasAuth) {
-        headers['proxy-authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
+      const headers = { ...req.headers, host: targetUrl.host }
+      delete headers['proxy-authorization']
+      delete headers['proxy-connection']
+      let transport = secure ? https : http
+      const options = {
+        host: targetHost, port: targetPort, method: req.method, signal, headers,
+        path: targetUrl.pathname + targetUrl.search,
       }
-      const transport = route.mode === 'https' ? https : http
-      const upReq = transport.request({ host, port, method: req.method, path: targetUrl.toString(), headers }, (upRes) => {
+      // Absolute-form HTTPS also needs a tunnel. Only the proxy CONNECT
+      // request may be sent before the target's TLS handshake succeeds.
+      if (route.mode === 'socks5' || (secure && route.mode !== 'direct')) {
+        const { socket, head } = await this.#openUpstreamConnect(route, targetHost, targetPort, signal)
+        if (signal.aborted || res.destroyed) return socket.destroy()
+        if (head?.length) socket.unshift(head)
+        options.createConnection = () => secure
+          ? tls.connect({ socket, host: targetHost, servername: net.isIP(targetHost) ? undefined : targetHost })
+          : socket
+      } else if (route.mode === 'http' || route.mode === 'https') {
+        const { host, port, username, password, hasAuth } = route.upstream
+        if (hasAuth) {
+          headers['proxy-authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
+        }
+        transport = route.mode === 'https' ? https : http
+        Object.assign(options, { host, port, path: targetUrl.toString() })
+      }
+
+      // Never reuse another route's (or the host's) idle HTTP connection.
+      if (!options.createConnection) options.agent = false
+      const upReq = transport.request(options, upRes => {
+        if (signal.aborted || res.destroyed) return upRes.destroy()
         this.#recordSuccess(targetDesc, route.label)
+        upRes.on('error', fail)
         res.writeHead(upRes.statusCode || 502, upRes.headers)
         upRes.pipe(res)
       })
-      upReq.setTimeout(this.connectTimeoutMs, () => upReq.destroy(new Error('上游代理请求超时')))
-      upReq.on('error', (err) => {
-        this.#recordFailure(targetDesc, err)
-        if (!res.headersSent) res.writeHead(502)
-        res.end('Bad Gateway')
-      })
+      upReq.setTimeout(this.connectTimeoutMs, () => upReq.destroy(new Error('上游请求超时')))
+      upReq.on('error', fail)
       req.pipe(upReq)
-      return
-    }
-
-    if (route.mode === 'socks5') {
-      try {
-        const sock = await connectViaSocks5({
-          proxyHost: route.upstream.host,
-          proxyPort: route.upstream.port,
-          username: route.upstream.username,
-          password: route.upstream.password,
-          targetHost,
-          targetPort,
-          timeoutMs: this.connectTimeoutMs,
-        })
-        const upReq = http.request({
-          host: targetHost,
-          port: targetPort,
-          method: req.method,
-          path: `${targetUrl.pathname}${targetUrl.search}`,
-          headers,
-          createConnection: () => sock,
-        }, (upRes) => {
-          this.#recordSuccess(targetDesc, route.label)
-          res.writeHead(upRes.statusCode || 502, upRes.headers)
-          upRes.pipe(res)
-        })
-        upReq.on('error', (err) => {
-          this.#recordFailure(targetDesc, err)
-          if (!res.headersSent) res.writeHead(502)
-          res.end('Bad Gateway')
-        })
-        req.pipe(upReq)
-      } catch (err) {
-        this.#recordFailure(targetDesc, err)
-        if (!res.headersSent) res.writeHead(502)
-        res.end('Bad Gateway')
-      }
-      return
-    }
-
-    // Direct plain HTTP
-    const transport = targetUrl.protocol === 'https:' ? https : http
-    const upReq = transport.request({
-      hostname: targetHost,
-      port: targetPort,
-      method: req.method,
-      path: `${targetUrl.pathname}${targetUrl.search}`,
-      headers,
-    }, (upRes) => {
-      this.#recordSuccess(targetDesc, route.label)
-      res.writeHead(upRes.statusCode || 502, upRes.headers)
-      upRes.pipe(res)
-    })
-    upReq.setTimeout(this.connectTimeoutMs, () => upReq.destroy(new Error('直连请求超时')))
-    upReq.on('error', (err) => {
-      this.#recordFailure(targetDesc, err)
-      if (!res.headersSent) res.writeHead(502)
-      res.end('Bad Gateway')
-    })
-    req.pipe(upReq)
+    } catch (err) { fail(err) }
   }
 }

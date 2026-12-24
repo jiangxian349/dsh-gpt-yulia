@@ -67,6 +67,7 @@ export function cancellable(task, signal) {
 
 export class AppServer {
   pending = new Map()
+  lateReplies = new Map()
   nextId = 1
   closed = false
 
@@ -115,12 +116,17 @@ export class AppServer {
     this.child.stdin.write(JSON.stringify(message) + '\n')
   }
 
-  request(method, params = {}, timeout = 25_000) {
+  request(method, params = {}, timeout = 25_000, onLateReply) {
     return new Promise((resolve, reject) => {
       const id = this.nextId++
       this.send({ id, method, params })
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        if (onLateReply) {
+          // Keep a bounded cleanup window if the child never replies.
+          if (this.lateReplies.size >= 64) this.lateReplies.delete(this.lateReplies.keys().next().value)
+          this.lateReplies.set(id, onLateReply)
+        }
         const error = failure('TIMEOUT', '等待 Codex ' + method + ' 超时')
         reject(error)
       }, timeout)
@@ -138,8 +144,10 @@ export class AppServer {
     }
     const call = this.pending.get(id)
     if (!call) {
-      // A late thread/start response after a timeout can leave an orphan.
-      if (result?.thread?.id) this.unsubscribe(result.thread.id)
+      // Unsolicited or duplicate frames do not own any thread.
+      const cleanup = this.lateReplies.get(id)
+      this.lateReplies.delete(id)
+      if (!error) cleanup?.(result)
       return
     }
     clearTimeout(call.timer)
@@ -168,6 +176,7 @@ export class AppServer {
       call.reject(error)
     }
     this.pending.clear()
+    this.lateReplies.clear()
     this.child.stdin.end()
     if (this.child.exitCode === null) this.child.kill()
     this.onClose(error)

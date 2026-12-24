@@ -25,16 +25,51 @@ function checkSection(value) {
   return text
 }
 
-export function validatedSummary(item) {
-  if (!item || (item.phase != null && item.phase !== 'final_answer')) reject('未收到最终摘要。')
-  const text = checkSection(String(item.text ?? ''))
-  if (!text) reject('未收到摘要内容。')
-  // A truncated JSON object may arrive from older or custom summarizers.
-  // Plain text and Markdown are the default DSH format.
-  if (/^\{\s*"[^"]+"\s*:/.test(text)) {
-    let parsed
-    try { parsed = JSON.parse(text) } catch { reject('收到不完整的 JSON 摘要。') }
-    for (const value of Object.values(parsed)) if (typeof value === 'string') checkSection(value)
+// DSH normally uses Markdown. Check standalone JSON responses from custom
+// summarizers without rewriting them or requiring specific section names.
+function checkStructured(text) {
+  const fence = /^```(json)?[ \t]*\r?\n/i.exec(text)
+  let body = text
+  if (fence) {
+    const rest = text.slice(fence[0].length)
+    const end = /^```[ \t]*\r?$/m.exec(rest)
+    if (!end && fence[1]) reject('JSON 摘要未完整结束。')
+    if (!end || end.index + end[0].length !== rest.length) return
+    body = rest.slice(0, end.index).trim()
   }
-  return text
+  // A bare link, checklist or [[wiki link]] is also valid Markdown.
+  const json = fence?.[1] || /^\{\s*(?:"|\}|$)|^\[\s*["{]|^null$|^"\s*"$/.test(body)
+  if (!json && !(body.startsWith('[') && body.endsWith(']'))) return
+  let parsed
+  try { parsed = JSON.parse(body) } catch {
+    if (json) reject('收到不完整的 JSON 摘要。')
+    return
+  }
+  const pending = [parsed]
+  let content = false
+  while (pending.length) {
+    const value = pending.pop()
+    if (typeof value === 'string') {
+      if (checkSection(value)) content = true
+    } else if (value && typeof value === 'object') {
+      if (value.error && Object.keys(value).every(key => /^(error|status|code|message|request_id)$/.test(key))) {
+        reject('收到服务错误。')
+      }
+      for (const child of Object.values(value)) pending.push(child)
+    }
+  }
+  if (!content) reject('未收到摘要内容。')
+}
+
+export function validatedSummary(completed) {
+  const items = Array.from(completed).filter(item => item.phase !== 'commentary')
+  if (!items.length || items.at(-1).phase === 'partial_answer') reject('未收到最终摘要。')
+  // Check every part before publishing even the first byte of the checkpoint.
+  return items.map(item => {
+    if (item.phase != null && item.phase !== 'final_answer' && item.phase !== 'partial_answer') reject('未收到最终摘要。')
+    const text = checkSection(item.text)
+    if (!text) reject('未收到摘要内容。')
+    checkStructured(text)
+    return text
+  }).join('\n\n')
 }

@@ -51,6 +51,7 @@ export class ProxyManager {
       logger,
     })
     this.clashCache = { at: 0, state: null }
+    this.routeRead = 0
     this.lastFallbackWarning = ''
     this.lastResolved = null
     this.delays = new Map()
@@ -84,20 +85,28 @@ export class ProxyManager {
 
   async #readMainClash({ bypassCache = false } = {}) {
     const now = Date.now()
-    if (!bypassCache && this.clashCache.state && now - this.clashCache.at < CLASH_CACHE_TTL_MS) {
-      return this.clashCache.state
+    if (!bypassCache) {
+      const { state, at, pending } = this.clashCache
+      if (pending) return pending
+      if (state && now - at < CLASH_CACHE_TTL_MS) return state
     }
     const readClash = this.deps.getClashState ?? getClashState
     const docCfg = this.getDoctorConfig()
-    const state = await readClash(docCfg?.clash || {}).catch(() => ({
+    const pending = readClash(docCfg?.clash || {}).catch(() => ({
       available: false, mixedPort: 0, tunEnabled: false, groups: [], nodes: [], activeNode: null, group: 'PROXY',
     }))
-    this.clashCache = { at: now, state }
+    // Concurrent connections share a discovery, but a forced refresh wins
+    // regardless of the order in which the controller replies.
+    this.clashCache = { pending }
+    const state = await pending
+    if (!this.closed && this.clashCache.pending === pending) this.clashCache = { at: Date.now(), state }
     return state
   }
 
   /** Resolve the active upstream for each new gateway connection. */
   async resolveUpstream({ bypassCache = false, config: pCfg = this.getProxyConfig(), preview = false } = {}) {
+    const generation = this.gateway.generation
+    const read = preview ? null : ++this.routeRead
     const mode = pCfg?.mode || 'inherit'
     let result
     if (mode === 'direct') {
@@ -229,7 +238,9 @@ export class ProxyManager {
     } else {
       throw new Error('未知的 ChatGPT 代理模式')
     }
-    if (!preview) this.recordRoute(result)
+    // A slow discovery from the previous node must not overwrite the
+    // route confirmed by a switch while its resolver was still pending.
+    if (read === this.routeRead && !this.closed && generation === this.gateway.generation) this.recordRoute(result)
     return result
   }
 

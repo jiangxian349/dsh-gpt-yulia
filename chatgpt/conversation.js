@@ -23,6 +23,7 @@ export class Conversation {
   queue = []
   calls = new Map()
   operations = new Map()
+  pendingRpc = new Map()
   turnId = null
   lastUsed = Date.now()
 
@@ -36,23 +37,41 @@ export class Conversation {
     if (this.closed || this.compacted || signature !== this.signature || messages.length <= this.length) return
     if (fingerprint(messages.slice(0, this.length)) !== this.prefix) return
     const rest = messages.slice(this.length)
-    const assistant = rest[0]?.role === 'assistant' ? rest.shift() : undefined
+    if (rest[0]?.role !== 'assistant') return
+    const assistant = rest.shift()
     if (assistant?.source?.provider && assistant.source.provider !== provider) return
+    if (assistant.source?.model && assistant.source.model !== this.windowConfig?.model) return
     if (rest.some(isCompactionCheckpointMessage)) return
+    // The DSH reply may have been edited while a tool was running. Reuse
+    // only when its visible text and ordered call IDs are still ours.
+    let text = ''
+    const ids = []
+    for (const block of assistant.content) {
+      if (block.type === 'text') text += block.text
+      else if (block.type === 'tool-call') ids.push(block.id)
+      else if (block.type !== 'reasoning') return
+    }
+    if (fingerprint([text, ids]) !== this.answer) return
     if (this.calls.size) {
       if (rest.length !== this.calls.size || rest.some(m => m.role !== 'tool' || !this.calls.has(toolCallIdOf(m)))) return
       if (new Set(rest.map(toolCallIdOf)).size === this.calls.size) return rest
-    } else if (assistant && rest.length && rest.every(m => ['user', 'system', 'developer'].includes(m.role))) {
-      if (assistant.content.some(b => b.type !== 'text' && b.type !== 'reasoning')) return
-      const text = assistant.content.filter(b => b.type === 'text').map(b => b.text).join('')
-      if (fingerprint(text) === this.answer) return rest
-    }
+    } else if (rest.length && rest.every(m => ['user', 'system', 'developer'].includes(m.role))) return rest
   }
 
   receive(event) {
     if (this.closed) return false
     const { id, method, params } = event
-    if (this.turnId && params.turnId && this.turnId !== params.turnId) return false
+    if (id != null && method !== 'item/tool/call') return false
+    // stdout may deliver start, tool and compaction frames in one read.
+    // Bind the turn before any frame can change state or reserve a call ID.
+    if (this.starting) {
+      this.starting.push(event)
+      return true
+    }
+    if (this.turnId && params.turnId && this.turnId !== params.turnId) {
+      if (id != null) this.rpc.send({ id, result: { success: false, contentItems: [] } })
+      return true
+    }
     if (method === 'thread/compacted' ||
         ((method === 'item/started' || method === 'item/completed') && params.item?.type === 'contextCompaction')) {
       this.compacted = true
@@ -61,8 +80,17 @@ export class Conversation {
       if (this.active) this.close(failure('CONTEXT_WINDOW_EXCEEDED', 'Codex 发生内部压缩，已停止本轮，交由 DSH 处理原始上下文。'))
       return true
     }
-    if (id != null && method !== 'item/tool/call') return false
     if (!this.active) return false
+    // A notification cannot be answered. Neither it nor an ambiguous RPC
+    // request may be converted to a side-effecting DSH tool call.
+    if (method === 'item/tool/call' && (
+      !(Number.isSafeInteger(id) || (typeof id === 'string' && id.length)) ||
+      !params.turnId || typeof params.callId !== 'string' || !params.callId ||
+      (this.pendingRpc.has(id) && this.pendingRpc.get(id) !== params.callId)
+    )) {
+      this.close(failure('INVALID_RESPONSE', 'Codex 工具调用的会话或请求 ID 缺失或冲突，已停止执行。'))
+      return true
+    }
     if (method === 'item/tool/call' && this.compacting) {
       // Keep the host's definitions for prefix reuse, never dispatch a tool
       // during DSH summarization, even if a model ignores the directive.
@@ -75,30 +103,36 @@ export class Conversation {
       return true
     }
     if (method === 'item/tool/call') {
-      const key = params.callId || id
+      const key = params.callId
       const signature = operationKey(this.names.get(params.tool), params.arguments)
       const existing = this.operations.get(key)
+      if (existing && existing.signature !== signature) {
+        this.close(failure('INVALID_REQUEST', '同一工具调用 ID 的参数发生变化，已停止执行。'))
+        return true
+      }
+      if (existing?.result) {
+        this.rpc.send({ id, result: existing.result })
+        return true
+      }
+      this.pendingRpc.set(id, key)
       if (existing) {
-        if (existing.signature !== signature) {
-          this.close(failure('INVALID_REQUEST', '同一工具调用 ID 的参数发生变化，已停止执行。'))
-        } else if (!existing.ids.has(id)) {
-          existing.ids.add(id)
-          if (existing.result) this.rpc.send({ id, result: existing.result })
-        }
+        existing.ids.add(id)
         return true
       }
       event.operation = { signature, ids: new Set([id]) }
       this.operations.set(key, event.operation)
     }
-    this.queue.push(event)
+    this.queue.push({ event, receivedAt: Date.now() })
     this.wake?.()
     return true
   }
 
   async next(signal, deadline) {
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) throw failure('TIMEOUT', '等待 ChatGPT 有效输出超时。')
+    // A slow consumer can suspend this generator at any yield. Judge
+    // buffered frames by arrival time, not by when DSH reads them.
     if (!this.queue.length && !this.closed) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) throw failure('TIMEOUT', '等待 ChatGPT 有效输出超时。')
       let timer
       try {
         await cancellable(new Promise((resolve, reject) => {
@@ -112,12 +146,15 @@ export class Conversation {
     }
     if (this.closed) throw this.closed
     signal?.throwIfAborted()
-    return this.queue.shift()
+    const frame = this.queue.shift()
+    if (frame.receivedAt > deadline) throw failure('TIMEOUT', '等待 ChatGPT 有效输出超时。')
+    return frame
   }
 
   close(error = failure('ABORTED', '会话已结束')) {
     if (this.closed) return
     this.closed = error
+    this.starting = null
     this.wake?.()
     if (!this.rpc.closed) {
       if (this.turnId) void this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 5000).catch(() => {})
@@ -125,13 +162,13 @@ export class Conversation {
     }
     this.calls.clear()
     this.operations.clear()
+    this.pendingRpc.clear()
     this.queue.length = 0
   }
 
   async *step(messages, delta, attachments, effort, signal, { purpose, budget, firstTimeout, replayed, onUsage, onOutput, hostTokens } = {}) {
     const compact = purpose === 'compaction'
     this.compacting = compact
-    let finalItem
     this.prefix = fingerprint(messages)
     this.length = messages.length
     if (this.calls.size) {
@@ -147,7 +184,10 @@ export class Conversation {
         const op = this.calls.get(key)
         op.result = result
         if (result.success) this.replayed?.add(op.signature)
-        for (const id of op.ids) this.rpc.send({ id, result })
+        for (const id of op.ids) {
+          this.pendingRpc.delete(id)
+          this.rpc.send({ id, result })
+        }
         this.calls.delete(key)
       }
     } else {
@@ -170,11 +210,12 @@ export class Conversation {
         signal?.throwIfAborted()
       }
       this.turnTokens = 0
+      this.starting = []
       this.active = true
       const start = this.rpc.request('turn/start', {
         threadId: this.threadId, input, effort,
       })
-      const { turn } = await cancellable(start, signal).catch(error => {
+      const started = await cancellable(start, signal).catch(error => {
         if (signal?.aborted) {
           void start.then(({ turn }) => this.rpc.request('turn/interrupt', {
             threadId: this.threadId, turnId: turn.id,
@@ -182,24 +223,39 @@ export class Conversation {
         }
         throw error
       })
+      const turnId = started?.turn?.id
+      if (typeof turnId !== 'string' || !turnId) throw failure('INVALID_RESPONSE', 'Codex 未返回本轮会话 ID。')
       if (this.closed) {
-        if (!this.rpc.closed) void this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id }, 5000).catch(() => {})
+        if (!this.rpc.closed) void this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId }, 5000).catch(() => {})
         throw this.closed
       }
-      this.turnId = turn.id
+      this.turnId = turnId
+      const early = this.starting
+      this.starting = null
+      for (const event of early) {
+        this.receive(event)
+        if (this.closed) throw this.closed
+      }
     }
 
     let index = 0
     let block
     let text = ''
     let incomplete = false
-    let answered = false
     let usage
     const streamed = new Map()
-    const completed = new Set()
+    const completed = new Map()
+    // DSH may pause after any chunk. A cancellation, logout or internal
+    // compaction during that pause must stop even a half-written tool call.
+    const session = this
+    function* publish(chunk) {
+      yield chunk
+      if (session.closed) throw session.closed
+      signal?.throwIfAborted()
+    }
     function* endBlock() {
       if (!block) return
-      yield { type: 'block-end', index: index++, block: { type: block.type, text: block.text } }
+      yield* publish({ type: 'block-end', index: index++, block: { type: block.type, text: block.text } })
       block = null
     }
     function* append(type, itemId, part) {
@@ -208,54 +264,47 @@ export class Conversation {
       if (block?.type !== type || block.itemId !== itemId) {
         yield* endBlock()
         block = { type, itemId, text: '' }
-        yield { type: 'block-start', index, blockType: type }
+        yield* publish({ type: 'block-start', index, blockType: type })
       }
       block.text += part
       if (type === 'text') text += part
-      yield { type: type + '-delta', index, text: part }
+      yield* publish({ type: type + '-delta', index, text: part })
     }
 
-    let deadline = Date.now() + Math.min(this.timeout, firstTimeout ?? this.timeout)
+    const resumedAt = Date.now()
+    let deadline = resumedAt + Math.min(this.timeout, firstTimeout ?? this.timeout)
     while (true) {
-      const event = await this.next(signal, deadline)
+      const { event, receivedAt } = await this.next(signal, deadline)
       const { method, params: p } = event
       if (p.turnId && p.turnId !== this.turnId) continue
-      if ((p.delta && (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta'))
-        || method === 'item/tool/call' || (method === 'item/completed' && p.item?.type === 'agentMessage')) {
-        deadline = Date.now() + this.timeout
-      }
-      if (compact && method.startsWith('item/')) {
-        if (method === 'item/agentMessage/delta' && p.delta && !completed.has(p.itemId)) {
-          streamed.set(p.itemId, (streamed.get(p.itemId) || '') + p.delta)
-        }
-        if (method === 'item/completed' && p.item?.type === 'agentMessage') {
-          const item = p.item
-          if (completed.has(item.id)) continue
-          if (!String(item.text ?? '').startsWith(streamed.get(item.id) ?? '')) {
-            throw failure('INVALID_RESPONSE', '压缩流与最终摘要不一致，已保留原历史。')
-          }
-          streamed.delete(item.id)
-          completed.add(item.id)
-          if (item.phase !== 'commentary') finalItem = item
-        }
-        continue
-      }
-      if (method === 'item/agentMessage/delta') {
-        if (completed.has(p.itemId)) continue
-        if (p.delta) streamed.set(p.itemId, (streamed.get(p.itemId) || '') + p.delta)
-        yield* append('text', p.itemId, p.delta)
-      } else if (method === 'item/reasoning/summaryTextDelta') {
-        yield* append('reasoning', p.itemId, p.delta)
+      if (method === 'item/agentMessage/delta' || method === 'item/reasoning/summaryTextDelta') {
+        const reasoning = method === 'item/reasoning/summaryTextDelta'
+        if (!p.delta || completed.has(p.itemId)) continue
+        if (typeof p.delta !== 'string') throw failure('INVALID_RESPONSE', 'Codex 返回了无效的文本增量。')
+        deadline = Math.max(resumedAt, receivedAt) + this.timeout
+        if (!reasoning) streamed.set(p.itemId, (streamed.get(p.itemId) || '') + p.delta)
+        if (!compact) yield* append(reasoning ? 'reasoning' : 'text', p.itemId, p.delta)
       } else if (method === 'item/completed' && p.item?.type === 'agentMessage') {
         const { id, phase } = p.item
-        if (completed.has(id)) continue
+        if (typeof id !== 'string' || !id) throw failure('INVALID_RESPONSE', 'Codex 消息缺少 ID。')
+        const previous = completed.get(id)
+        if (previous) {
+          if (previous.phase !== phase || previous.text !== p.item.text) {
+            throw failure('INVALID_RESPONSE', '同一消息 ID 收到了不一致的回复，已停止本轮。')
+          }
+          continue
+        }
         const prefix = streamed.get(id) || ''
-        const full = p.item.text ?? prefix
-        if (!full.startsWith(prefix)) throw failure('INVALID_RESPONSE', '流式内容和最终回复不一致，请重试。')
+        const full = p.item.text ?? (compact ? undefined : prefix)
+        if (typeof full !== 'string' || !full.startsWith(prefix)) {
+          throw failure('INVALID_RESPONSE', compact ? '压缩流与最终摘要不一致，已保留原历史。' : '流式内容和最终回复不一致，请重试。')
+        }
         streamed.delete(id)
-        completed.add(id)
+        completed.set(id, p.item)
+        if (full) deadline = Math.max(resumedAt, receivedAt) + this.timeout
+        if (compact) continue
         if (['commentary', 'partial_answer'].includes(phase)) incomplete = true
-        else if (full.trim()) answered = true
+        else if (full.trim()) incomplete = false
         yield* append('text', id, full.slice(prefix.length))
         yield* endBlock()
       } else if (method === 'thread/tokenUsage/updated') {
@@ -281,19 +330,21 @@ export class Conversation {
         }
         this.calls.set(callId, event.operation)
         onOutput?.()
-        yield { type: 'block-start', index, blockType: 'tool-call' }
-        yield { type: 'tool-call-delta', index, id: callId, name, argumentsDelta: args }
-        yield { type: 'block-end', index: index++, block: { type: 'tool-call', id: callId, name, arguments: args } }
+        yield* publish({ type: 'block-start', index, blockType: 'tool-call' })
+        yield* publish({ type: 'tool-call-delta', index, id: callId, name, argumentsDelta: args })
+        yield* publish({ type: 'block-end', index: index++, block: { type: 'tool-call', id: callId, name, arguments: args } })
         // Drain concurrent calls already received. Later ones stay queued until
         // DSH has returned every result from this step.
-        if (this.queue[0]?.method === 'item/tool/call') continue
-        if (usage) yield { type: 'usage', usage }
+        if (this.queue[0]?.event.method === 'item/tool/call') continue
+        this.answer = fingerprint([text, [...this.calls.keys()]])
+        if (usage) yield* publish({ type: 'usage', usage })
         return 'tool-calls'
       } else if (method === 'error' && !p.willRetry) {
         throw turnFailure(p.error)
       } else if (method === 'turn/completed' && p.turn.id === this.turnId) {
         this.active = false
         this.operations.clear()
+        this.pendingRpc.clear()
         this.replayed = undefined
         this.turnId = null
         this.queue.length = 0
@@ -302,13 +353,13 @@ export class Conversation {
         if (p.turn.status !== 'completed') throw turnFailure(p.turn.error)
         if (compact) {
           if (streamed.size) throw failure('INVALID_RESPONSE', '摘要流未完整结束，已保留原历史。')
-          yield* append('text', finalItem?.id, validatedSummary(finalItem))
+          yield* append('text', 'summary', validatedSummary(completed.values()))
           yield* endBlock()
         }
-        if (streamed.size || (incomplete && !answered)) throw failure('INVALID_RESPONSE', 'ChatGPT 只返回了进度或部分内容，未收到最终回复。')
+        if (streamed.size || incomplete) throw failure('INVALID_RESPONSE', 'ChatGPT 只返回了进度或部分内容，未收到最终回复。')
         if (!text.trim()) throw failure('INVALID_RESPONSE', 'ChatGPT 没有返回有效内容，请重试。')
-        if (usage) yield { type: 'usage', usage }
-        this.answer = fingerprint(text)
+        if (usage) yield* publish({ type: 'usage', usage })
+        this.answer = fingerprint([text, []])
         return 'stop'
       }
     }

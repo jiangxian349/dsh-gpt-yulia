@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
 import test from 'node:test'
-import { LocalProxyGateway, isLoopbackHost, parseUpstreamUrl, probeProxyProtocol } from '../proxy/gateway.js'
+import { LocalProxyGateway, isLoopbackHost, maskProxyUrl, parseUpstreamUrl, probeProxyProtocol } from '../proxy/gateway.js'
 import { buildProxyEnv } from '../proxy/manager.js'
 
 /** Tiny echo target TCP server representing a remote TLS/HTTP destination. */
@@ -374,4 +374,158 @@ test('unload drains pending CONNECT, idle clients and concurrent start/close wit
   const reopened = await gateway.start()
   assert.ok(reopened.port)
   await gateway.close()
+})
+
+function httpVia(port, url = 'http://fake-remote.example/status') {
+  return new Promise(resolve => {
+    const request = http.get({ host: '127.0.0.1', port, path: url, agent: false }, response => {
+      const chunks = []
+      response.on('data', chunk => chunks.push(chunk))
+      response.on('end', () => resolve(Buffer.concat(chunks).toString()))
+      response.on('error', () => resolve('cancelled'))
+    })
+    request.setTimeout(1500, () => request.destroy())
+    request.on('error', () => resolve('cancelled'))
+  })
+}
+
+test('a route reset stops an HTTP request still waiting for the old route', { timeout: 4000 }, async t => {
+  const old = await startMockHttpProxy()
+  t.after(() => old.server.close())
+  let release, entered
+  const ready = new Promise(resolve => { entered = resolve })
+  const route = new Promise(resolve => { release = resolve })
+  const gateway = new LocalProxyGateway({ requireAuth: false, resolveUpstream: () => { entered(); return route } })
+  t.after(() => gateway.close())
+  const { port } = await gateway.start()
+  const result = httpVia(port)
+  await ready
+  gateway.resetActiveTunnels('test')
+  release({ mode: 'http', upstreamUrl: 'http://127.0.0.1:' + old.port })
+  assert.equal(await result, 'cancelled')
+  assert.equal(old.hits.length, 0)
+  assert.match(await httpVia(port), /^HTTP-OK/)
+  assert.equal(old.hits.length, 1)
+})
+
+test('a route reset cancels active plain HTTP forwards and preserves local requests', { timeout: 5000 }, async t => {
+  const responses = []
+  let both
+  const ready = new Promise(resolve => { both = resolve })
+  const upstream = http.createServer((req, res) => {
+    responses.push(res)
+    if (responses.length === 2) both()
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  const base = 'http://127.0.0.1:' + upstream.address().port
+  const gateway = new LocalProxyGateway({ requireAuth: false, resolveUpstream: () => ({ mode: 'http', upstreamUrl: base }) })
+  t.after(() => gateway.close())
+  const { port } = await gateway.start()
+  const remote = httpVia(port)
+  const local = httpVia(port, base + '/local')
+  await ready
+  gateway.resetActiveTunnels('test')
+  for (const res of responses) res.end('ok')
+  assert.deepEqual(await Promise.all([remote, local]), ['cancelled', 'ok'])
+})
+
+test('switching cancels in-flight HTTP and SOCKS5 handshakes on both sides', { timeout: 6000 }, async t => {
+  for (const mode of ['http', 'socks5']) {
+    let socket, handshake, closed
+    const started = new Promise(resolve => { handshake = resolve })
+    const drained = new Promise(resolve => { closed = resolve })
+    const server = net.createServer(peer => {
+      socket = peer
+      peer.on('error', () => {})
+      peer.once('data', handshake)
+      peer.once('close', closed)
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => { socket?.destroy(); server.close() })
+    const upstreamUrl = mode + '://127.0.0.1:' + server.address().port
+    const gateway = new LocalProxyGateway({ requireAuth: false, resolveUpstream: () => ({ mode, upstreamUrl }) })
+    t.after(() => gateway.close())
+    const { port } = await gateway.start()
+    const result = connectThroughGateway({ gatewayPort: port, target: 'fake-remote.example:443' })
+      .then(() => 'connected', () => 'reset')
+    await started
+    gateway.resetActiveTunnels('test')
+    const disconnected = await Promise.race([
+      drained.then(() => true),
+      new Promise(resolve => setTimeout(() => resolve(false), 1500).unref()),
+    ])
+    assert.ok(disconnected, mode + ' upstream remained open after reset')
+    assert.equal(await result, 'reset')
+    assert.equal(gateway.pendingForwards.size, 0)
+    assert.equal(gateway.getMetrics().failedRequests, 0)
+  }
+})
+
+test('plain HTTP via SOCKS5 uses the selected tunnel and releases completed requests', { timeout: 5000 }, async t => {
+  const target = http.createServer((req, res) => res.end(req.headers.host + req.url))
+  await new Promise(resolve => target.listen(0, '127.0.0.1', resolve))
+  t.after(() => { target.closeAllConnections(); target.close() })
+  const socks = await startMockSocks5Proxy({ redirectTargetPort: target.address().port })
+  t.after(() => socks.server.close())
+  const gateway = new LocalProxyGateway({ requireAuth: false, resolveUpstream: () => ({
+    mode: 'socks5', upstreamUrl: 'socks5://127.0.0.1:' + socks.port,
+  }) })
+  t.after(() => gateway.close())
+  const { port } = await gateway.start()
+  assert.equal(await httpVia(port), 'fake-remote.example/status')
+  assert.equal(socks.hits[0].host, 'fake-remote.example')
+  assert.equal(gateway.pendingForwards.size, 0)
+})
+
+test('HTTPS URLs use end-to-end TLS through HTTP and SOCKS proxies', { timeout: 5000 }, async t => {
+  const hello = []
+  const target = net.createServer(socket => {
+    socket.on('error', () => {})
+    socket.once('data', chunk => { hello.push(chunk); socket.destroy() })
+  })
+  await new Promise(resolve => target.listen(0, '127.0.0.1', resolve))
+  t.after(() => target.close())
+  for (const mode of ['http', 'socks5']) {
+    const proxy = mode === 'http' ? await startMockHttpProxy() : await startMockSocks5Proxy()
+    t.after(() => proxy.server.close())
+    const upstreamUrl = mode + '://127.0.0.1:' + proxy.port
+    const gateway = new LocalProxyGateway({ requireAuth: false, resolveUpstream: () => ({ mode, upstreamUrl }) })
+    t.after(() => gateway.close())
+    const { port } = await gateway.start()
+    const url = 'https://fake-remote.example:' + target.address().port + '/only-after-tls'
+    assert.equal(await httpVia(port, url), 'Bad Gateway')
+    if (mode === 'http') assert.equal(proxy.hits[0].kind, 'connect')
+    const packet = hello.pop()
+    assert.equal(packet[0], 0x16)
+    assert.ok(packet.includes('fake-remote.example'))
+    assert.ok(!packet.includes('only-after-tls'))
+    assert.equal(gateway.pendingForwards.size, 0)
+  }
+})
+
+test('invalid or malformed upstream credentials cannot appear in errors or masked URLs', () => {
+  for (const raw of ['http://sample:private@host:999999', 'sample:private@host:0',
+    'socks5://sample:private%zz@host:9000', 'http://sample:private@host:0']) {
+    const parsed = parseUpstreamUrl(raw)
+    assert.equal(parsed.ok, false)
+    assert.doesNotMatch(parsed.error, /sample|private/)
+    assert.doesNotMatch(maskProxyUrl(raw), /sample|private/)
+  }
+  assert.equal(parseUpstreamUrl('http://test:p%40ss%25@localhost:8080').password, 'p@ss%')
+})
+
+test('invalid CONNECT ports are rejected before contacting the upstream', { timeout: 4000 }, async t => {
+  let reads = 0
+  const gateway = new LocalProxyGateway({ requireAuth: false, resolveUpstream: () => {
+    reads++
+    return { mode: 'error' }
+  } })
+  t.after(() => gateway.close())
+  const { port } = await gateway.start()
+  for (const target of ['fake-remote.example:65537', 'fake-remote.example:0', '[::1]:65536']) {
+    const response = await connectThroughGateway({ gatewayPort: port, target })
+    assert.equal(response.status, 400)
+  }
+  assert.equal(reads, 0)
 })

@@ -1188,3 +1188,153 @@ test('an unrelated forbidden request and a stale compaction event leave a parked
   assert.equal(last.reason.kind, 'stop')
   assert.match(last.text, /resumed/)
 })
+
+test('editing the assistant text alongside a parked tool causes typed replay of the DSH edit', async t => {
+  const { run } = setup(t)
+  const options = { tools: [tool] }
+  const first = await run([user('tool')], options)
+  const edited = { role: 'assistant', content: [{ type: 'text', text: 'DSH revision' }, ...first.blocks] }
+  const result = { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'done' }] }
+  const final = await run([user('tool'), edited, result], options)
+  assert.equal(final.reason.kind, 'stop')
+  const { history } = JSON.parse(final.text)
+  assert.deepEqual(history?.map(item => item.role ?? item.type), ['user', 'assistant', 'function_call', 'function_call_output'])
+  assert.equal(history[1].content[0].text, 'DSH revision')
+  assert.equal(history[3].call_id, result.toolCallId)
+})
+
+test('unexpected Codex instruction files stop a thread before replay or generation', async t => {
+  const { run, runtime } = setup(t)
+  const rpc = await runtime.connect()
+  const request = rpc.request.bind(rpc)
+  const sent = []
+  rpc.request = async (method, ...args) => {
+    sent.push(method)
+    const result = await request(method, ...args)
+    if (method === 'thread/start') result.instructionSources = ['private-name.md']
+    return result
+  }
+  const response = await run([user('old'), user('tool')], { tools: [tool] })
+  assert.equal(response.reason.failure?.code, 'INVALID_REQUEST')
+  assert.doesNotMatch(response.reason.failure.message, /private-name/)
+  assert.ok(sent.includes('thread/unsubscribe'))
+  assert.ok(!sent.includes('thread/inject_items') && !sent.includes('turn/start'))
+  assert.equal(runtime.sessions.size, 0)
+})
+
+test('a disconnected quota transport never masquerades as a rejected login', async t => {
+  const { runtime } = setup(t)
+  await runtime.status(true)
+  runtime.statusCache = null
+  const epoch = runtime.accountEpoch
+  const rpc = runtime.rpc
+  const original = rpc.request.bind(rpc)
+  rpc.request = async (method, ...args) => {
+    if (method !== 'account/rateLimits/read') return original(method, ...args)
+    await new Promise(resolve => setImmediate(resolve))
+    rpc.close()
+    throw Object.assign(Error('connection closed'), { code: 'TRANSPORT' })
+  }
+  await assert.rejects(runtime.status(false), { code: 'TRANSPORT' })
+  assert.equal(runtime.accountEpoch, epoch)
+  assert.equal(runtime.statusCache, null)
+  assert.equal(runtime.authenticated, false)
+  assert.equal((await runtime.status(true)).ok, true)
+})
+
+test('account and catalog responses arriving at disconnect cannot authorize the replacement process', async t => {
+  for (const target of ['account/read', 'model/list']) {
+    const { runtime } = setup(t)
+    const rpc = await runtime.connect()
+    const original = rpc.request.bind(rpc)
+    rpc.request = async (method, ...args) => {
+      if (method !== target) return original(method, ...args)
+      rpc.close()
+      return { account: { type: 'chatgpt' }, data: [{ model: 'stale-model' }] }
+    }
+    const read = target === 'account/read' ? runtime.account(rpc) : runtime.models(true)
+    await assert.rejects(read, { code: 'TRANSPORT' })
+    assert.equal(runtime.authenticated, false)
+    assert.equal(runtime.catalog, undefined)
+    assert.equal(runtime.expires, 0)
+    assert.equal((await runtime.status(true)).ok, true)
+    assert.ok(!runtime.catalog.has('stale-model'))
+  }
+})
+
+test('a duplicate thread ID never steals an existing tool or unsubscribes its owner', async t => {
+  const { runtime, run } = setup(t)
+  const options = { tools: [tool] }
+  const first = await run([user('tool')], options)
+  const [owner] = runtime.sessions.values()
+  const rpc = runtime.rpc
+  const original = rpc.request.bind(rpc)
+  const methods = []
+  rpc.request = async (method, ...args) => {
+    methods.push(method)
+    if (method === 'thread/start') return { thread: { id: owner.threadId }, model, modelProvider: 'openai', isolatedDynamicTools: true }
+    return original(method, ...args)
+  }
+  const conflict = await run([user('another')], { sessionId: 'other' })
+  assert.equal(conflict.reason.failure?.code, 'INVALID_RESPONSE')
+  // An unsolicited duplicate response also has no right to close this owner.
+  rpc.receive({ id: -42, result: { thread: { id: owner.threadId } } })
+  assert.ok(!methods.includes('turn/start') && !methods.includes('thread/unsubscribe'))
+  assert.equal(runtime.threads.get(owner.threadId), owner)
+  const result = { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'ok' }] }
+  assert.equal((await run([user('tool'), first.assistant, result], options)).reason.kind, 'stop')
+})
+
+test('only abandoned thread starts can clean up a late reply, exactly once', async t => {
+  for (const action of ['timeout', 'abort']) {
+    const { runtime, run } = setup(t)
+    runtime.config.autoRepair = false
+    const rpc = await runtime.connect()
+    const controller = new AbortController()
+    const send = rpc.send.bind(rpc)
+    const request = rpc.request.bind(rpc)
+    const released = []
+    let start
+    rpc.send = message => {
+      if (message.method !== 'thread/start') return send(message)
+      start = message
+      if (action === 'abort') queueMicrotask(() => controller.abort())
+    }
+    rpc.request = (method, params, timeout, cleanup) =>
+      request(method, params, method === 'thread/start' && action === 'timeout' ? 5 : timeout, cleanup)
+    rpc.unsubscribe = id => released.push(id)
+    const res = await run([user('test')], { signal: controller.signal })
+    assert.equal(res.reason.failure.code, action === 'abort' ? 'ABORTED' : 'TIMEOUT')
+    assert.deepEqual(released, [])
+    const late = { id: start.id, result: { thread: { id: 'late' } } }
+    rpc.receive(late)
+    rpc.receive(late)
+    await Promise.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(released, ['late'], action)
+    assert.equal(rpc.pending.size + rpc.lateReplies.size + runtime.threads.size + runtime.creating, 0)
+  }
+})
+
+test('a cancelled or invalidated tool stream cannot finish dispatching after DSH pauses at a chunk', async t => {
+  for (const cause of ['abort', 'compaction', 'account']) {
+    const { runtime, adapter } = setup(t)
+    const controller = new AbortController()
+    const stream = adapter.stream({ sessionId: cause, model, provider: PROVIDER, tools: [tool],
+      messages: [user('tool')], signal: controller.signal })
+    const chunks = []
+    for await (const chunk of stream) {
+      chunks.push(chunk)
+      if (chunk.type !== 'block-start' || chunk.blockType !== 'tool-call') continue
+      const [session] = runtime.sessions.values()
+      if (cause === 'abort') controller.abort()
+      else if (cause === 'compaction') runtime.event({ method: 'thread/compacted',
+        params: { threadId: session.threadId, turnId: session.turnId } })
+      else runtime.event({ method: 'account/updated', params: {} })
+    }
+    const expected = { abort: 'ABORTED', compaction: 'CONTEXT_WINDOW_EXCEEDED', account: 'INVALID_CREDENTIAL' }
+    assert.equal(chunks.at(-1).reason?.failure?.code, expected[cause], cause)
+    assert.ok(!chunks.some(chunk => chunk.type === 'tool-call-delta' || chunk.type === 'block-end'))
+    assert.equal(runtime.stats.toolSteps + runtime.sessions.size + runtime.threads.size + runtime.locks.size, 0)
+  }
+})
