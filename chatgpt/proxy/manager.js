@@ -16,6 +16,12 @@ export function strictIsolated(proxy) {
   return proxy.mode === 'clash_isolated' && proxy.isolated?.allowSharedFallback === false
 }
 
+function sharedEndpoint(state) {
+  const mode = state.portProtocol === 'socks5' ? 'socks5' : 'http'
+  const url = mode + '://127.0.0.1:' + state.mixedPort
+  return { mode, upstreamUrl: url, maskedUrl: url, host: '127.0.0.1', port: state.mixedPort, activeNode: state.activeNode || null }
+}
+
 // Only fixed messages reach the UI. Native config errors can contain a URL,
 // a local file path or an entire line of a subscription.
 function isolatedIssue(message = '') {
@@ -152,17 +158,11 @@ export class ProxyManager {
       } else {
         // Graceful degradation to live Clash shared port when isolated core is unavailable
         const mainClash = strictIsolated(pCfg) ? null : await this.#readMainClash({ bypassCache })
-        if (mainClash?.available && mainClash.mixedPort > 0 && String(mainClash.mode).toLowerCase() !== 'direct' &&
+        if (mainClash?.available && mainClash.mixedPort > 0 && mainClash.fallbackAllowed !== false && String(mainClash.mode).toLowerCase() !== 'direct' &&
             !['DIRECT', 'REJECT'].includes(mainClash.activeNode)) {
-          const url = `http://127.0.0.1:${mainClash.mixedPort}`
           result = {
-            mode: 'http',
+            ...sharedEndpoint(mainClash),
             configMode: 'clash_isolated',
-            upstreamUrl: url,
-            maskedUrl: url,
-            host: '127.0.0.1',
-            port: mainClash.mixedPort,
-            activeNode: mainClash.activeNode || null,
             label: `降级借用 Clash :${mainClash.mixedPort}`,
             source: 'clash_shared_fallback',
             warning: isolatedIssue(started.error) + ' 当前通过共享 Clash 连接。',
@@ -186,18 +186,12 @@ export class ProxyManager {
     } else if (mode === 'clash_shared') {
       const mainClash = await this.#readMainClash({ bypassCache })
       if (mainClash?.available && mainClash.mixedPort > 0) {
-        const url = `http://127.0.0.1:${mainClash.mixedPort}`
-        const directModeWarn = String(mainClash.mode || '').toLowerCase() === 'direct'
-          ? '后台 Clash 当前处于直连（direct）模式，借用端口时 ChatGPT 请求会被直连放行；请将 Clash 切回规则/全局模式，或改用「插件独享节点」'
-          : ''
+        const directModeWarn = String(mainClash.mode || '').toLowerCase() === 'direct' || mainClash.activeNode === 'DIRECT'
+          ? '后台 Clash 选择了直连，借用端口时请求可能直连。请检查 Clash 出口或改用插件独享节点。'
+          : mainClash.fallbackAllowed === false ? '无法确认后台 Clash 使用了可用代理节点，请检查出口。' : ''
         result = {
-          mode: 'http',
+          ...sharedEndpoint(mainClash),
           configMode: 'clash_shared',
-          upstreamUrl: url,
-          maskedUrl: url,
-          host: '127.0.0.1',
-          port: mainClash.mixedPort,
-          activeNode: mainClash.activeNode || null,
           label: `借用 Clash :${mainClash.mixedPort}${mainClash.activeNode ? ` (${mainClash.activeNode})` : ''}`,
           source: 'clash',
           warning: directModeWarn,
@@ -254,6 +248,7 @@ export class ProxyManager {
       actual: route?.mode === 'error' ? '不可用' : route?.fallbackUsed ? PROXY_MODE_LABELS.clash_shared :
         route?.tunDirect ? '共享 Clash TUN' : route || ['inherit', 'direct'].includes(cfg.mode) ? PROXY_MODE_LABELS[cfg.mode] : '待连接',
       activeNode: route?.activeNode || null,
+      fallbackUsed: !!route?.fallbackUsed,
       core: core?.running ? { version: core.version, port: core.port } : null,
       warning: route?.warning || (route?.mode === 'error' ? '当前网络配置不可用，请诊断连接。' : ''),
       lastSync: isolated ? this.lastSync : undefined,
@@ -303,7 +298,8 @@ export class ProxyManager {
     const controller = this.sidecar.getController()
     if (!controller || this.getProxyConfig().mode !== 'clash_isolated') return null
     const req = this.deps.mihomoRequest ?? mihomoRequest
-    const path = '/proxies/' + encodeURIComponent(name) + '/delay?timeout=3000&url=' + encodeURIComponent('https://chatgpt.com/')
+    const endpoint = this.sidecar.nodeDelayPath?.(name) ?? '/proxies/' + encodeURIComponent(name) + '/delay'
+    const path = endpoint + '?timeout=3000&url=' + encodeURIComponent('https://chatgpt.com/')
     let delay = null
     try {
       const res = await req(controller, path, { timeoutMs: 4000 })
@@ -346,7 +342,16 @@ export class ProxyManager {
     const chosen = candidates.map((n, i) => ({ ...n, ms: delays[i] })).filter(n => n.ms != null)
       .sort((a,b) => rank(a) - rank(b) || a.ms - b.ms)[0]
     if (!chosen || !allowed()) return false
-    if (!(await this.sidecar.selectNode(chosen.name)).ok) return false
+    if (!(await this.sidecar.selectNode(chosen.name)).ok) {
+      // An unconfirmed write may already have changed a nested selector.
+      // Never report the previous route unless it can be restored.
+      if (!upstream.activeNode || !(await this.sidecar.selectNode(upstream.activeNode)).ok) {
+        this.gateway.resetActiveTunnels('failover-unconfirmed')
+        await this.sidecar.stop()
+        this.recordRoute({ mode: 'error' })
+      }
+      return false
+    }
     this.recordRoute({ ...upstream, activeNode: chosen.name, label: '独享节点 ' + chosen.name })
     this.gateway.resetActiveTunnels('isolated-failover')
     return true
@@ -390,21 +395,18 @@ export function buildProxyEnv(proxyUrl = '', baseEnv = process.env, { clearOnEmp
   const env = { ...baseEnv }
   if (proxyUrl) {
     for (const key of Object.keys(env)) {
-      if (/^(?:https?|all)_proxy$/i.test(key) || (loopbackOnly && /^no_proxy$/i.test(key))) delete env[key]
+      if (/^(?:https?|wss?|all)_proxy$/i.test(key) || (loopbackOnly && /^no_proxy$/i.test(key))) delete env[key]
     }
-    env.HTTP_PROXY = proxyUrl
-    env.HTTPS_PROXY = proxyUrl
-    env.http_proxy = proxyUrl
-    env.https_proxy = proxyUrl
-    delete env.ALL_PROXY
-    delete env.all_proxy
+    for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'WS_PROXY', 'WSS_PROXY']) {
+      env[name] = env[name.toLowerCase()] = proxyUrl
+    }
     const existingNoProxy = String(env.NO_PROXY || env.no_proxy || '').trim()
     const required = ['127.0.0.1', 'localhost', '::1']
     const merged = [...new Set([...existingNoProxy.split(',').map((s) => s.trim()).filter(Boolean), ...required])]
     env.NO_PROXY = merged.join(',')
     env.no_proxy = env.NO_PROXY
   } else if (clearOnEmpty) {
-    for (const key of Object.keys(env)) if (/^(?:https?|all)_proxy$/i.test(key)) delete env[key]
+    for (const key of Object.keys(env)) if (/^(?:https?|wss?|all|no)_proxy$/i.test(key)) delete env[key]
   }
   return env
 }

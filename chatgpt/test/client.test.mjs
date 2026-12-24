@@ -63,7 +63,7 @@ async function mount(t, respond) {
     return result instanceof Response ? result : Response.json(result)
   }
   vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
-    window, fetch, setTimeout: fn => setImmediate(fn),
+    window, fetch, setTimeout: fn => setImmediate(fn), clearTimeout: clearImmediate,
   })
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
@@ -218,4 +218,54 @@ test('network remains usable offline, retries a missing read route and never rep
   ui.find('type', 'checkbox', fallback).props.onChange({ target: { checked: false } })
   await ui.flush()
   assert.deepEqual(ui.actions.at(-1), { action: 'save', mode: 'clash_isolated', allowSharedFallback: false })
+})
+
+test('status-only refresh reconciles both fallback transitions, timeout stays editable without retry', async t => {
+  let fallback = true, sampledAt = 100
+  const ui = await mount(t, (endpoint, body) => {
+    const route = fallback
+      ? { actual: '借用后台 Clash', activeNode: 'Shared', fallbackUsed: true }
+      : { actual: '插件独享节点', activeNode: 'Solo', fallbackUsed: false, core: { port: 12010 } }
+    const base = { ok: true, route, sampledAt: ++sampledAt }
+    return endpoint === 'status' ? { ...base, windows: [], models: [] } : {
+      ...base, mode: 'clash_isolated', sharedFallback: fallback, autoRepair: false,
+      firstTimeout: body.firstTimeout ?? 20000, nodes: fallback ? [] : [{ name: 'Solo', active: true }],
+    }
+  })
+  await ui.expand('clash')
+  const badge = () => ui.find('data-badge', 'isolated-fallback')
+  const rows = () => ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+  assert.ok(badge())
+  fallback = false
+  await ui.click(ui.button('刷新模型'))
+  assert.equal(badge(), undefined)
+  assert.equal(rows().length, 1)
+  assert.match(ui.text(rows()[0]), /Solo当前/)
+  fallback = true
+  await ui.click(ui.button('刷新模型'))
+  assert.ok(badge())
+  assert.equal(rows().length, 0)
+  assert.equal(ui.actions.filter(a => a.action === 'read').length, 3)
+  const timeout = ui.find('aria-label', '首响应超时')
+  assert.ok(!timeout.props.disabled)
+  timeout.props.onChange({ target: { value: '0' } })
+  await ui.flush()
+  assert.deepEqual(ui.actions.at(-1), { action: 'policy', firstTimeout: 0 })
+})
+
+test('a pending or failed status never hides nodes started after the first network read', async t => {
+  for (const pending of [true, false]) {
+    let reads = 0, finish
+    const ui = await mount(t, endpoint => {
+      if (endpoint === 'status') return pending ? new Promise(resolve => { finish = resolve }) : { ok: false, error: 'timeout' }
+      return { ok: true, mode: 'clash_isolated', nodes: ++reads > 1 ? [{ name: 'A', active: true }, { name: 'B' }] : [] }
+    })
+    await ui.expand('clash')
+    const rows = ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+    assert.equal(rows.length, 2)
+    assert.ok(!ui.button('切换', rows[1]).props.disabled)
+    finish?.({ ok: false, error: 'timeout' })
+    await ui.flush()
+    assert.equal(reads, 2)
+  }
 })

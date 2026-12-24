@@ -711,26 +711,26 @@ window.__ModuleLoader__.load({
               onChange: (e) => doc.handleToggleDoctor(e.target.checked),
               style: { width: '15px', height: '15px', cursor: 'pointer', flexShrink: 0 },
             })),
-          h('label', { style: dependentRowStyle(false) },
+          h('label', { style: { ...dependentRowStyle(false), opacity: 1 } },
             h('div', { style: { minWidth: 0 } },
-              h('div', { style: { fontWeight: 500 } }, '无响应自动触发诊断时长'),
+              h('div', { style: { fontWeight: 500 } }, '首响应超时'),
               h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '发出消息后，等待模型首次响应的时间。对新请求生效。')),
+                '等待模型首次输出的时间。关闭自动修复后仍然生效。')),
             h('select', {
               className: 'dsh-gpt-select', 'aria-label': '首响应超时',
               value: curStallStr,
-              disabled: !doc.doctorEnabled,
+              disabled: proxyLocked,
               onChange: (e) => doc.handleStallTimeoutChange(e.target.value),
               style: {
                 fontSize: '11px', padding: '4px 8px', borderRadius: '6px',
-                cursor: doc.doctorEnabled ? 'pointer' : 'default', flexShrink: 0,
+                cursor: proxyLocked ? 'default' : 'pointer', flexShrink: 0,
               },
             }, stallOptions.map((opt) => h('option', { key: opt.v, value: opt.v }, opt.label)))),
           h('label', { style: dependentRowStyle(true) },
             h('div', { style: { minWidth: 0 } },
               h('div', { style: { fontWeight: 500 } }, '节点异常时按下方优先级自动切换独享节点'),
               h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '检测候选节点到 ChatGPT 的延迟，只切换插件的独享节点。')),
+                '对话连接失败或点击「诊断并修复」仍无法连接时，按优先级试用可达节点，保留原首选节点。')),
             h('input', {
               type: 'checkbox',
               checked: doc.clashEnabled,
@@ -993,6 +993,7 @@ window.__ModuleLoader__.load({
       const [dragIndex, setDragIndex] = React.useState(null)
       const [dragOverIndex, setDragOverIndex] = React.useState(null)
       const lock = React.useRef(false)
+      const reread = React.useRef(null)
       const busy = !!pending || refreshing
 
       async function act(action, params = {}) {
@@ -1045,15 +1046,32 @@ window.__ModuleLoader__.load({
       }, [])
       // Status can start the core or change the active node after the initial read.
       React.useEffect(() => {
-        if (pending || refreshing || !info || loadError || !data?.sampledAt || !info.sampledAt || data.sampledAt <= info.sampledAt) return
-        if (info.mode === 'clash_isolated' && !info.sharedFallback && data?.route?.activeNode &&
-            !info.nodes?.some(n => n.active && n.name === data.route.activeNode)) {
+        if (pending || !info || loadError || info.mode !== 'clash_isolated') return
+        // Never wait for a healthy account connection to let the user choose
+        // another node. Bound the follow-up reads even if startup fails.
+        if ((refreshing || error) && !info.nodes?.length && !info.sharedFallback) {
+          const phase = refreshing ? 'waiting' : 'failed'
+          if (reread.current === phase) return
+          const read = () => { reread.current = phase; void act('read') }
+          if (!refreshing) { read(); return }
+          const timer = setTimeout(read, 1500)
+          return () => clearTimeout(timer)
+        }
+        reread.current = null
+        if (refreshing || !data?.sampledAt || !info.sampledAt || data.sampledAt <= info.sampledAt) return
+        const route = data.route
+        if (!route) return
+        const changed = route.fallbackUsed != null && route.fallbackUsed !== !!info.sharedFallback
+        const newNode = !route.fallbackUsed && route.activeNode &&
+          !info.nodes?.some(n => n.active && n.name === route.activeNode)
+        if (changed || newNode || route.actual !== info.route?.actual || route.core?.port !== info.route?.core?.port) {
           void act('read')
         }
-      }, [data, pending, refreshing, info, loadError])
+      }, [data, error, pending, refreshing, info, loadError])
 
       const current = data && (!info || data.sampledAt > info.sampledAt) ? data : info
       const route = current?.route || {}
+      const fallbackUsed = route.fallbackUsed ?? info?.sharedFallback
       const nodes = info?.nodes || []
       const nodeOrder = mergeOrderedNodes(nodes, info?.nodePriority)
       const disabledSet = new Set(nodes.filter(n => n.disabled).map(n => n.name))
@@ -1083,7 +1101,7 @@ window.__ModuleLoader__.load({
         doctorNotice: notice('diagnose', 'repair'),
         proxySettings: {
           systemProxy: { enabled: info?.systemProxy },
-          effective: { label, error: route.actual === '不可用', warning: route.warning, fallbackUsed: info?.sharedFallback },
+          effective: { label, error: route.actual === '不可用', warning: route.warning, fallbackUsed },
         },
         proxyMode, savedProxyMode: info?.mode, maskedUrl: info?.custom, customProxyUrl,
         proxyBusy: action === 'save', proxyTestBusy: action === 'testCustom',
@@ -1108,7 +1126,7 @@ window.__ModuleLoader__.load({
         handleFallback: allowSharedFallback => act('save', { mode: 'clash_isolated', allowSharedFallback }),
         clash: {
           available: nodes.length > 0, nodes,
-          activeNode: info?.sharedFallback || route.actual === '不可用' ? null : nodes.find(n => n.active && !n.disabled)?.name,
+          activeNode: fallbackUsed || route.actual === '不可用' ? null : nodes.find(n => n.active && !n.disabled)?.name,
           isolated: true, version: route.core?.version, mixedPort: route.core?.port,
         },
         nodeOrder, disabledSet, nodeMetaByName, delayMap, nodeSearch, setNodeSearch,

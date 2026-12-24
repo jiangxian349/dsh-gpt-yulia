@@ -5,6 +5,7 @@ import { Runtime, createAdapter, PROVIDER, readQuota } from '../index.js'
 import { toolCatalog, toolResult, userInput } from '../history.js'
 import { describe } from '../rpc.js'
 import { codexCommand, settings } from '../deployment.js'
+import { contextLimits } from '../context.js'
 
 const model = 'gpt-test'
 const user = (text, ...blocks) => ({ role: 'user', content: [{ type: 'text', text }, ...blocks] })
@@ -132,8 +133,9 @@ test('attachments, session and purpose isolation, simultaneous generation and sa
     run([user('reject')]),
   ])
   const input = JSON.parse(other.text).input
-  assert.match(input[0].text, /文 件\/x.zip/)
+  assert.equal(input[0].text, 'image')
   assert.equal(input[1].url, 'data:image/png;base64,cG5n')
+  assert.match(input[2].text, /文 件\/x.zip/)
   assert.equal(same.reason.failure.code, 'INVALID_REQUEST')
   assert.doesNotMatch((await pending).text, /x.zip/)
 })
@@ -598,4 +600,204 @@ test('authentication changes invalidate old threads, routing readiness alone pre
   assert.equal(runtime.sessions.size, 0)
   assert.equal(runtime.lastUsage, undefined)
   assert.equal(runtime.authenticated, false)
+})
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+const logout = runtime => runtime.event({ method: 'account/updated', params: { authMode: null } })
+
+test('logout during the first account read prevents starting a turn with the previous identity', async t => {
+  const { runtime, run } = setup(t)
+  const rpc = await runtime.connect()
+  const methods = []
+  const entered = deferred(), response = deferred()
+  rpc.request = method => {
+    methods.push(method)
+    entered.resolve()
+    return response.promise
+  }
+  const work = run([user('first')])
+  await entered.promise
+  logout(runtime)
+  response.resolve({ account: { type: 'chatgpt', planType: 'pro' } })
+  assert.equal((await work).reason.failure.code, 'INVALID_CREDENTIAL')
+  assert.equal(runtime.authenticated, false)
+  assert.deepEqual(methods, ['account/read'])
+})
+
+test('stale model and account responses cannot publish data or clear the next refresh', async t => {
+  const { runtime } = setup(t)
+  const rpc = await runtime.connect()
+  for (const method of ['model/list', 'account/read']) {
+    const old = deferred(), next = deferred(), entered = deferred()
+    let count = 0
+    rpc.request = op => {
+      assert.equal(op, method)
+      entered.resolve()
+      return count++ ? next.promise : old.promise
+    }
+    const read = () => method === 'account/read' ? runtime.account(rpc, true) : runtime.models(true)
+    const stale = read()
+    await entered.promise
+    logout(runtime)
+    const fresh = read()
+    old.resolve({ data: [{ model: 'old' }], account: { type: 'chatgpt', planType: 'plus' } })
+    await assert.rejects(stale, { code: 'INVALID_CREDENTIAL' })
+    assert.equal(runtime.catalog, undefined)
+    assert.equal(runtime.authenticated, false)
+    const concurrent = read()
+    next.resolve({ data: [{ model: 'current' }], account: { type: 'chatgpt', planType: 'pro' } })
+    const [a, b] = await Promise.all([fresh, concurrent])
+    assert.equal(count, 2)
+    assert.equal(a, b)
+    if (method === 'model/list') assert.deepEqual([...a.keys()], ['current'])
+    else assert.equal(a, 'pro')
+  }
+})
+
+test('logout while projecting a user image never sends turn/start after unsubscribe', async t => {
+  const { runtime, run } = setup(t)
+  const rpc = await runtime.connect()
+  const request = rpc.request.bind(rpc)
+  const methods = []
+  const entered = deferred(), image = deferred()
+  runtime.ctx.get = () => ({ readImageRequest: () => { entered.resolve(); return image.promise } })
+  rpc.request = (method, ...args) => {
+    methods.push(method)
+    return request(method, ...args)
+  }
+  const work = run([user('describe', { type: 'image', attachment: {} })])
+  await entered.promise
+  logout(runtime)
+  image.resolve({ data: Buffer.from('test'), mediaType: 'image/png' })
+  assert.equal((await work).reason.failure.code, 'INVALID_CREDENTIAL')
+  assert.ok(methods.includes('thread/unsubscribe'))
+  assert.ok(!methods.includes('turn/start'))
+  assert.equal(runtime.sessions.size, 0)
+})
+
+test('replay tracks completed calls across progress messages and new handoffs', async t => {
+  const { runtime, run } = setup(t, 'reissue')
+  const call = i => ({ role: 'assistant', content: [{ type: 'tool-call', id: 'old', name: tool.name, arguments: { i } }] })
+  const result = toolCallId => ({ role: 'tool', toolCallId, content: [{ type: 'text', text: 'done' }] })
+  const progress = { role: 'assistant', content: [{ type: 'text', text: 'in progress' }] }
+  const notice = { ...user('context'), source: { kind: 'runtime-context' } }
+  const options = { tools: [tool] }
+  const history = [user('task'), call(0), result('old'), progress, notice]
+  const repeated = await run(history, options)
+  assert.equal(repeated.reason.failure?.code, 'INVALID_REQUEST')
+  assert.deepEqual(repeated.blocks, [])
+  const rebuilt = [user('task'), call(1), result('old')]
+  const first = await run(rebuilt, options)
+  assert.equal(first.reason.kind, 'tool-calls')
+  const [session] = runtime.sessions.values()
+  session.receive({ method: 'item/tool/call', id: 92, params: {
+    threadId: session.threadId, turnId: session.turnId, callId: 'new-id', arguments: { i: 0 }, tool: [...session.names.keys()][0],
+  } })
+  const last = await run([...rebuilt, first.assistant, result(first.blocks[0].id)], options)
+  assert.equal(last.reason.failure?.code, 'INVALID_REQUEST')
+  assert.deepEqual(last.blocks, [])
+  assert.equal((await run([...history, user('run again')], options)).reason.kind, 'tool-calls')
+})
+
+test('rebuilding a waiting tool session immediately gives a free slot to the oldest waiter', async t => {
+  const { runtime, run } = setup(t)
+  Object.assign(runtime.config, { maxThreads: 1, queueTimeoutMs: 1000 })
+  const first = await run([user('tool')], { tools: [tool] })
+  const order = []
+  const b = run([user('second')], { sessionId: 'b' }).then(r => { order.push('b'); return r })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(runtime.waiting.size, 1)
+  const a = run([user('tool'), first.assistant,
+    { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'done' }] },
+    { ...user('notice'), source: { kind: 'runtime-context' } },
+  ], { tools: [tool] }).then(r => { order.push('a'); return r })
+  assert.deepEqual((await Promise.all([a, b])).map(r => r.reason.kind), ['stop', 'stop'])
+  assert.deepEqual(order, ['b', 'a'])
+  assert.equal(runtime.waiting.size + runtime.creating, 0)
+})
+
+test('an automatic switch gates new turns until controller confirmation and tunnel reset', async t => {
+  const { runtime, run } = setup(t)
+  const rpc = await runtime.connect()
+  const request = rpc.request.bind(rpc)
+  const called = deferred(), confirm = deferred(), log = []
+  runtime.config.proxy = { mode: 'clash_isolated', isolated: { allowSharedFallback: false } }
+  runtime.proxy.sidecar = {
+    ensureStarted: async () => ({ ok: true, activeNode: 'A', port: 12345 }),
+    getClashState: async () => ({ activeNode: 'A', nodes: [{ name: 'A' }, { name: 'B' }] }),
+    getController: () => ({}),
+    selectNode: async () => { log.push('select'); called.resolve(); await confirm.promise; return { ok: true } },
+    stop: async () => {},
+  }
+  runtime.proxy.deps.mihomoRequest = async () => ({ status: 200, json: { delay: 10 } })
+  runtime.proxy.gateway.resetActiveTunnels = () => log.push('reset')
+  rpc.request = async (method, params, ...rest) => {
+    if (method === 'turn/start') {
+      log.push(params.input[0].text)
+      if (log.length === 1) throw Object.assign(new Error('timed out'), { code: 'TIMEOUT' })
+    }
+    return request(method, params, ...rest)
+  }
+  const retry = run([user('retry')])
+  await called.promise
+  const b = run([user('second')], { sessionId: 'b' })
+  await new Promise(resolve => setImmediate(resolve))
+  confirm.resolve()
+  const results = await Promise.all([retry, b])
+  assert.deepEqual(log.slice(0, 3), ['retry', 'select', 'reset'])
+  assert.ok(log.indexOf('second') > log.indexOf('reset'))
+  assert.deepEqual(results.map(r => r.reason.kind), ['stop', 'stop'])
+  assert.equal(runtime.switching, null)
+})
+
+test('image positions identify the original user and tool message after replay', async () => {
+  const pic = { type: 'image', attachment: {} }
+  const service = { readImage: async () => ({ data: Buffer.from('abc') }) }
+  const call = { role: 'assistant', content: [{ type: 'tool-call', name: 'show', id: 'a', arguments: {} }] }
+  const result = { role: 'tool', toolCallId: 'a', content: [{ type: 'text', text: 'seen' }] }
+  const old = await userInput([user('old', pic), call, result, user('new')], service)
+  const toolPic = await userInput([user('old'), call, { ...result, content: [pic] }, user('new')], service)
+  const recent = await userInput([user('old'), call, result, user('new', pic)], service)
+  assert.match(old[0].text, /^\[user\]\nold$/)
+  assert.match(toolPic[0].text, /\[tool result a succeeded\]/)
+  assert.match(recent[0].text, /\[latest user request\]\nnew$/)
+  for (const input of [old, toolPic, recent]) assert.equal(input[1].type, 'image')
+  assert.match(toolPic[2].text, /\[latest user request\]\nnew/)
+  const missing = await userInput([user('old', { ...pic, offloaded: true }), user('new')], service)
+  assert.equal(missing[1].text, '[image unavailable]')
+  const pair = await userInput([user('before', pic, { type: 'text', text: 'between' }, pic, { type: 'text', text: 'after' })], service)
+  assert.deepEqual(pair.map(b => b.text ?? b.type), ['before', 'image', 'between', 'image', 'after'])
+})
+
+test('configured context is only an advertised ceiling and unrelated quota IDs never fill empty windows', async () => {
+  assert.deepEqual(contextLimits({ contextWindow: 800000 }), { advertised: 115200, input: 117760 })
+  assert.equal(contextLimits({ contextWindow: 800000 }, 1000000).advertised, 800000)
+  assert.equal(contextLimits({ contextWindow: 16000 }).advertised, 16000)
+  const quota = limitId => readQuota({ request: async () => ({
+    rateLimitsByLimitId: { codex: { primary: null } },
+    rateLimits: { limitId, primary: { usedPercent: 100, windowDurationMins: 300 } },
+  }) })
+  assert.deepEqual(await quota('other-product'), [])
+  for (const id of ['codex', undefined]) assert.equal((await quota(id))[0].remaining, 0)
+})
+
+test('unloading between turn/start and its acknowledgement cancels the pending RPC without a transport failure', async t => {
+  const { runtime, run } = setup(t)
+  const rpc = await runtime.connect()
+  const send = rpc.send.bind(rpc)
+  const pending = new Promise(resolve => {
+    rpc.send = message => message.method === 'turn/start' ? resolve() : send(message)
+  })
+  const work = run([user('wait for start')])
+  await pending
+  await runtime.close()
+  assert.equal((await work).reason.kind, 'aborted')
+  assert.equal(rpc.pending.size, 0)
+  assert.equal(runtime.stats.failed, 0)
+  assert.equal(runtime.stats.cancelled, 1)
 })

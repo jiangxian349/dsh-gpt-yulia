@@ -34,10 +34,11 @@ export function describe(error) {
     .replace(/(Bearer\s+|sk-)[^\s"]+/gi, '$1***').slice(0, 600)
   let code = 'SERVER'
   if (/context window|context.length|contextWindowExceeded/i.test(message)) code = 'CONTEXT_WINDOW_EXCEEDED'
-  else if (/rate.limit|usage.limit|quota|429|usageLimitExceeded/i.test(message)) code = 'RATE_LIMIT'
+  else if (/\b429\b|too many requests|(?:rate.?limit|usage.?limit|quota).{0,24}(?:exceeded|exhausted|reached)|rate.limited/i.test(message)) code = 'RATE_LIMIT'
   else if (/authenticat|unauthorized|401|403|forbidden|login/i.test(message)) code = 'INVALID_CREDENTIAL'
   else if (/timed out|timeout/i.test(message)) code = 'TIMEOUT'
-  else if (/network|connection|disconnect|socket|stream closed|fetch failed|EPIPE|ECONNRESET|ENOTFOUND|thread not found|unknown thread|\b50[234]\b/i.test(message)) code = 'TRANSPORT'
+  else if (/network|connection|disconnect|socket|stream closed|fetch failed|error sending request|EPIPE|ECONNRESET|ENOTFOUND|thread not found|unknown thread|\b50[234]\b/i.test(message)) code = 'TRANSPORT'
+  else if (/rate.limit|usage.limit|quota/i.test(message)) code = 'RATE_LIMIT'
   else if (/model.*(?:unknown|not found|not supported)/i.test(message)) code = 'UNKNOWN_MODEL'
   else if (/invalid param|invalid request/i.test(message)) code = 'INVALID_REQUEST'
   if (['TRANSPORT','TIMEOUT','INVALID_CREDENTIAL','INVALID_REQUEST','INVALID_RESPONSE','UNKNOWN_MODEL','RATE_LIMIT','CONTEXT_WINDOW_EXCEEDED'].includes(error?.code)) code = error.code
@@ -60,10 +61,22 @@ export class AppServer {
   nextId = 1
   closed = false
 
-  constructor({ file, args, env }, onEvent, onClose) {
+  constructor({ file, args, env, cleanup }, onEvent, onClose) {
     this.onEvent = onEvent
     this.onClose = onClose
-    const child = this.child = spawn(file, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    let child
+    try {
+      child = this.child = spawn(file, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
+    } catch (error) {
+      cleanup?.()
+      throw error
+    }
+    if (cleanup) {
+      this.disposed = new Promise(resolve => child.once('close', () => {
+        cleanup()
+        resolve()
+      }))
+    }
     child.on('error', e => this.close(e))
     child.stdin.on('error', e => this.close(e))
     child.on('exit', () => this.close())
@@ -82,7 +95,7 @@ export class AppServer {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.2.0' },
+      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.2.1' },
       capabilities: { experimentalApi: true },
     })
     this.send({ method: 'initialized' })
@@ -128,6 +141,14 @@ export class AppServer {
 
   unsubscribe(threadId) {
     void this.request('thread/unsubscribe', { threadId }, 5000).catch(() => {})
+  }
+
+  async waitForDisposal() {
+    if (!this.disposed) return
+    let timer
+    try {
+      await Promise.race([this.disposed, new Promise(resolve => { timer = setTimeout(resolve, 1500) })])
+    } finally { clearTimeout(timer) }
   }
 
   close(error = failure('TRANSPORT', 'Codex 进程已退出，下次请求将重新连接。')) {

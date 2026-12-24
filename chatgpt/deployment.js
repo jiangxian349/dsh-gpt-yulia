@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { buildProxyEnv, PROXY_MODE_LABELS, strictIsolated } from './proxy/manager.js'
+import { buildProxyEnv, PROXY_MODE_LABELS } from './proxy/manager.js'
+import { scopeCodexHome } from './codex-home.js'
 
 export function settings(env = process.env) {
   const file = env.DSH_GPT_LOCAL_FILE || join(homedir(), '.dsh', 'dsh-gpt-yulia.local.json')
@@ -93,8 +94,8 @@ export async function codexCommand(binary, env = process.env, platform = process
   throw new Error('未找到 Codex，请安装 Codex CLI 或设置 DSH_GPT_CODEX_BIN 为 codex.exe 完整路径。')
 }
 
-export async function launchSpec(config, manager) {
-  const command = await codexCommand(config.binary)
+export async function launchSpec(config, manager, baseEnv = process.env) {
+  const command = await codexCommand(config.binary, baseEnv)
   const mode = config.proxy.mode
   let url = ''
   if (mode !== 'inherit' && mode !== 'direct') {
@@ -102,7 +103,10 @@ export async function launchSpec(config, manager) {
     if (upstream.mode === 'error') throw new Error(upstream.error)
     url = await manager.getGatewayUrl()
   }
-  const env = buildProxyEnv(url, process.env, { clearOnEmpty: mode === 'direct', loopbackOnly: strictIsolated(config.proxy) })
+  const env = buildProxyEnv(url, baseEnv, { clearOnEmpty: mode === 'direct', loopbackOnly: !!url })
+  // A system proxy retry would skip the selected route on network errors.
+  if (mode !== 'inherit') command.args.push('-c', 'features.system_proxy_fallback=false', '-c', 'features.respect_system_proxy=false')
+  if (mode === 'direct') env.NO_PROXY = env.no_proxy = '*'
   if (command.file === process.execPath) env.ELECTRON_RUN_AS_NODE = '1'
-  return { ...command, env }
+  return { ...command, env, cleanup: mode === 'inherit' ? undefined : scopeCodexHome(env) }
 }

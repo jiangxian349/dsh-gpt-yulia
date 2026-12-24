@@ -3,7 +3,8 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-const SPECIAL_NON_PROXY_TYPES = new Set(['Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass'])
+const SPECIAL_NON_PROXY_TYPES = new Set(['Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass', 'PassRule'])
+const BUILT_INS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE'])
 const PREFERRED_GROUP_PATTERN = /^(?:proxy|proxies|节点选择|🚀\s*节点选择|🔰\s*节点选择|手动切换|select|main)$/i
 const OWN_SIDECAR_PIPE_PATTERN = /^dsh-(?:agy|gpt)-mihomo-/i
 
@@ -23,27 +24,35 @@ export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined,
       ? { socketPath: conn.target, path: reqPath, method, headers }
       : { hostname: conn.hostname, port: conn.port, path: reqPath, method, headers }
 
-    let settled = false
+    let settled = false, deadline
     const finish = (err, value) => {
       if (settled) return
       settled = true
+      clearTimeout(deadline)
       if (err) reject(err)
       else resolve(value)
     }
 
+    const incomplete = () => finish(new Error('Mihomo 控制器响应中断。'))
     const req = http.request(options, (res) => {
       const chunks = []
+      res.once('error', finish)
+      res.once('aborted', incomplete)
+      res.once('close', () => { if (!res.complete) incomplete() })
       res.on('data', (chunk) => chunks.push(chunk))
       res.on('end', () => {
+        if (!res.complete) return incomplete()
         const text = Buffer.concat(chunks).toString('utf8')
         let json
         try { json = text ? JSON.parse(text) : undefined } catch { json = undefined }
         finish(null, { status: res.statusCode ?? 0, text, json })
       })
     })
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`mihomo request timed out (${reqPath})`))
-    })
+    // An inactivity timeout alone misses both a truncated body and slow trickles.
+    deadline = setTimeout(() => {
+      finish(new Error('Mihomo 控制器请求超时。'))
+      req.destroy()
+    }, timeoutMs)
     req.on('error', (err) => finish(err))
     if (payload !== undefined) req.write(payload)
     req.end()
@@ -247,6 +256,21 @@ export function selectDefaultGroup(groups = [], desiredGroup = '') {
   return groups.find((g) => g.name !== 'GLOBAL') ?? groups[0]
 }
 
+// Global mode always starts at GLOBAL, even when the configured rule group
+// has a healthy selector of its own. Follow the selected chain to its leaf.
+function selectedExit(proxies, name) {
+  const visited = new Set()
+  while (name && !visited.has(name)) {
+    visited.add(name)
+    const entry = Object.hasOwn(proxies, name) ? proxies[name] : null
+    if (BUILT_INS.has(name) || SPECIAL_NON_PROXY_TYPES.has(entry?.type)) return { name, usable: false }
+    if (!entry) return { name, usable: false }
+    if (!Array.isArray(entry.all)) return { name, usable: !!entry.type && entry.type !== 'Unknown' }
+    name = entry.now
+  }
+  return { name: null, usable: false }
+}
+
 /** Read Clash configs, proxy groups, active node, and node metadata. */
 export async function getClashState(clashCfg = {}, { controller } = {}) {
   const conn = controller ?? await discoverController(clashCfg)
@@ -268,9 +292,18 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
       mihomoRequest(conn, '/configs', { timeoutMs: 3000 }),
       mihomoRequest(conn, '/proxies', { timeoutMs: 3000 }),
     ])
-    const cfg = cfgRes.json ?? {}
-    const proxiesMap = proxiesRes.json?.proxies ?? {}
-    const mixedPort = Number(cfg['mixed-port'] || cfg.port || cfg['socks-port'] || 0) || 0
+    if (cfgRes.status !== 200 || !cfgRes.json || proxiesRes.status !== 200 || !proxiesRes.json?.proxies) {
+      throw new Error('无法确认 Clash 控制器状态。')
+    }
+    const cfg = cfgRes.json
+    const proxiesMap = proxiesRes.json.proxies
+    const port = key => {
+      const n = Number(cfg[key])
+      return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0
+    }
+    const httpPort = port('mixed-port') || port('port')
+    const mixedPort = httpPort || port('socks-port')
+    const mode = String(cfg.mode || '').toLowerCase()
     const groups = Object.values(proxiesMap)
       .filter((entry) => entry && Array.isArray(entry.all) && entry.all.length > 0)
       .map((entry) => ({
@@ -287,7 +320,17 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
       })
 
     const desiredGroup = String(clashCfg.group || '').trim()
-    const chosenGroup = selectDefaultGroup(groups, desiredGroup)
+    const chosenGroup = mode === 'global' ? groups.find(g => g.name === 'GLOBAL') : selectDefaultGroup(groups, desiredGroup)
+    const exit = selectedExit(proxiesMap, mode === 'direct' ? 'DIRECT' : chosenGroup?.now)
+    if (exit.name && !BUILT_INS.has(exit.name) && !Object.hasOwn(proxiesMap, exit.name)) {
+      // Members supplied by a provider are not present in /proxies itself.
+      const result = await mihomoRequest(conn, '/providers/proxies', { timeoutMs: 3000 })
+      const members = Object.values(result.json?.providers || {}).flatMap(p =>
+        p?.vehicleType !== 'Compatible' && Array.isArray(p?.proxies) ? p.proxies : [])
+      const matches = members.filter(p => p?.name === exit.name)
+      exit.usable = result.status === 200 && matches.length > 0 && matches.every(p =>
+        p.type && p.type !== 'Unknown' && !p.all && !SPECIAL_NON_PROXY_TYPES.has(p.type))
+    }
 
     const nodes = (chosenGroup?.all ?? []).map((name) => {
       const info = proxiesMap[name] ?? {}
@@ -300,7 +343,7 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
         type: String(info.type || 'Unknown'),
         alive: Boolean(info.alive),
         delay,
-        isSpecial: SPECIAL_NON_PROXY_TYPES.has(String(info.type || '')) || name === 'DIRECT' || name === 'REJECT',
+        isSpecial: SPECIAL_NON_PROXY_TYPES.has(String(info.type || '')) || BUILT_INS.has(name),
       }
     })
 
@@ -310,12 +353,14 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
       transport: conn.transport,
       version: conn.version,
       mixedPort,
-      mode: String(cfg.mode || ''),
+      portProtocol: httpPort ? 'http' : 'socks5',
+      mode,
       tunEnabled: Boolean(cfg.tun?.enable),
       groups,
       group: chosenGroup?.name ?? (desiredGroup || 'PROXY'),
       groupType: chosenGroup?.type ?? '',
-      activeNode: chosenGroup?.now ?? null,
+      activeNode: exit.name,
+      fallbackAllowed: exit.usable,
       nodes,
     }
   } catch (error) {

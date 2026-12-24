@@ -65,7 +65,7 @@ async function savePolicy(runtime, request) {
 }
 
 function busy(runtime) {
-  return runtime.locks.size || runtime.opening || (runtime.checking && !runtime.quotaRead) || runtime.refreshing || runtime.readingAccount ||
+  return runtime.locks.size || runtime.opening || runtime.refreshing || (!runtime.statusRead && (runtime.checking || runtime.readingAccount)) ||
     [...runtime.sessions.values()].some(s => s.calls.size)
 }
 
@@ -75,22 +75,38 @@ async function diagnose(runtime, repair) {
   const add = (label, status, detail) => layers.push({ label, status, detail })
   if (repair) {
     if (busy(runtime)) throw new Error('请等待生成、工具或刷新结束后再修复。')
-    runtime.quotaRead?.abort()
+    runtime.statusRead?.abort()
     runtime.proxy.invalidateCache()
     runtime.proxy.gateway.resetActiveTunnels('manual-repair')
     runtime.rpc?.close()
     runtime.statusCache = null
     actions.push('已清理插件连接，重新连接 Codex')
   }
-  try {
-    const detail = await runtime.proxy.diagnose()
-    const route = runtime.proxy.routeInfo()
-    add('本机代理', route.warning ? 'warn' : 'ok', route.warning || detail)
-  } catch (error) { add('本机代理', 'error', describe(error).message) }
-  const start = Date.now()
-  let status, failure
-  try { status = await runtime.status(true) } catch (error) { failure = describe(error) }
-  const elapsed = Date.now() - start
+  let status, failure, elapsed
+  for (let pass = 0; ; pass++) {
+    try {
+      const detail = await runtime.proxy.diagnose()
+      const route = runtime.proxy.routeInfo()
+      add('本机代理', route.warning ? 'warn' : 'ok', route.warning || detail)
+    } catch (error) { add('本机代理', 'error', describe(error).message) }
+    const start = Date.now()
+    failure = undefined
+    try { status = await runtime.status(true) } catch (error) { failure = describe(error) }
+    elapsed = Date.now() - start
+    // Only an explicit repair may move an idle, unreachable route. A missing
+    // quota alone is never a reason to switch a working account connection.
+    if (!repair || pass || !['TRANSPORT', 'TIMEOUT'].includes(failure?.code) ||
+        runtime.config.proxy.mode !== 'clash_isolated' || runtime.config.proxy.isolated?.autoFailover === false ||
+        runtime.stopped || busy(runtime) || runtime.sessions.size) break
+    const available = () => !runtime.stopped && !busy(runtime) && !runtime.sessions.size
+    runtime.switching = runtime.proxy.failover(available)
+    try {
+      if (!await runtime.switching.catch(() => false)) break
+      actions.push('已按优先级切换独享节点，本次运行生效，保留原首选节点')
+      runtime.statusCache = null
+      layers.length = 0
+    } finally { runtime.switching = null }
+  }
   const quota = status?.windows.length
   const code = status?.quotaError || failure?.code
   add('ChatGPT 额度接口', quota ? 'ok' : code ? 'error' : 'warn',
@@ -164,6 +180,7 @@ async function change(runtime, request) {
     throw error
   }
   runtime.config.proxy = next
+  runtime.statusRead?.abort()
   runtime.statusCache = null
   manager.invalidateCache()
   if (strictIsolated(prev) !== strictIsolated(next) ||
@@ -191,7 +208,7 @@ export async function networkControl(runtime, request) {
     runtime.switching = action === 'sync' ? runtime.proxy.syncNodes() : change(runtime, request)
     try {
       notice = await runtime.switching || '已保存并应用'
-      runtime.quotaRead?.abort()
+      runtime.statusRead?.abort()
     } finally {
       runtime.switching = null
       runtime.statusCache = null

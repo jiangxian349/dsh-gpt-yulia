@@ -56,7 +56,7 @@ test('a route change can interrupt a stuck quota read, without replaying it or l
   rt.sessions.set('pending', { calls: new Map([['tool', 1]]) })
   const change = () => networkControl(rt, { action: 'save', mode: 'direct' })
   await assert.rejects(change(), /等待工具/)
-  assert.ok(!rt.quotaRead.signal.aborted)
+  assert.ok(!rt.statusRead.signal.aborted)
   rt.sessions.clear()
   const changed = await change()
   assert.equal(changed.mode, 'direct')
@@ -285,4 +285,114 @@ test('manual diagnose and repair expose actual layer failures, respect active wo
   for (let i = 0; i < 35; i++) rt.log(true, String(i))
   assert.equal(rt.history.length, 30)
   assert.equal(rt.history[0].summary, '34')
+})
+
+test('switching aborts a stalled settings login, and a late response cannot overwrite the new status', async t => {
+  const dir = mkdtempSync(join(process.cwd(), 'network-test-'))
+  const file = join(dir, 'settings.local.json')
+  const rt = new Runtime({}, settings({ DSH_GPT_LOCAL_FILE: file }))
+  t.after(async () => { await rt.close(); rmSync(dir, { recursive: true, force: true }) })
+  let finish, started, calls = 0
+  const ready = new Promise(resolve => { started = resolve })
+  rt.connect = async () => ({ async request(method) {
+    if (method === 'account/read') {
+      if (++calls === 1) return new Promise(resolve => { finish = resolve; started() })
+      return { account: { type: 'chatgpt', planType: 'pro' } }
+    }
+    return method === 'model/list' ? { data: [{ model: 'm' }] } : {}
+  } })
+  const first = assert.rejects(rt.status(true), { code: 'ABORTED' })
+  await ready
+  const switchRoute = () => networkControl(rt, { action: 'save', mode: 'direct' })
+  rt.locks.add('generating')
+  await assert.rejects(switchRoute(), /正在生成/)
+  rt.locks.clear()
+  assert.equal((await switchRoute()).mode, 'direct')
+  await first
+  assert.equal((await rt.status(true)).planType, 'pro')
+  finish({ account: null })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(rt.authenticated, true)
+  assert.equal(calls, 2)
+  assert.equal(rt.statusCache.data.planType, 'pro')
+})
+
+test('settings retry workspace discovery only once and never retry a usage limit', async t => {
+  const rt = new Runtime({}, { proxy: { mode: 'inherit' } })
+  t.after(() => rt.close())
+  let attempts = 0, message = 'workspace routing discovery timed out'
+  rt.connect = async () => ({ async request(method) {
+    assert.equal(method, 'account/read')
+    attempts++
+    throw Error(message)
+  } })
+  await assert.rejects(rt.status(true), { code: 'TIMEOUT', message: /切换节点/ })
+  assert.equal(attempts, 2)
+  message = '429'
+  await assert.rejects(rt.status(true), /429/)
+  assert.equal(attempts, 3)
+})
+
+test('automatic failover restores a partially changed selector or stops the unconfirmed core', async t => {
+  const rt = new Runtime({}, { proxy: { mode: 'clash_isolated' } })
+  const manager = rt.proxy
+  t.after(() => rt.close())
+  let restore = true, stopped = false
+  const selected = []
+  manager.sidecar.ensureStarted = async () => ({ ok: true, port: 12010, activeNode: 'A' })
+  manager.isolatedNodes = async () => [{ name: 'A', active: true }, { name: 'B' }]
+  manager.measure = async () => 200
+  manager.sidecar.selectNode = async name => {
+    selected.push(name)
+    return { ok: name === 'A' && restore }
+  }
+  manager.sidecar.stop = async () => { stopped = true }
+  assert.equal(await manager.failover(() => true), false)
+  assert.deepEqual(selected, ['B', 'A'])
+  assert.equal(manager.routeInfo().activeNode, 'A')
+  assert.equal(stopped, false)
+  restore = false
+  assert.equal(await manager.failover(() => true), false)
+  assert.deepEqual(selected, ['B', 'A', 'B', 'A'])
+  assert.equal(stopped, true)
+  assert.equal(manager.routeInfo().actual, '不可用')
+})
+
+test('manual repair may retry an unreachable isolated route once, retaining the saved preference and checking the new route', async t => {
+  const config = { proxy: { mode: 'clash_isolated', isolated: { node: 'A' } } }
+  const rt = new Runtime({}, config)
+  t.after(() => rt.close())
+  let selected = 'A', moves = 0, failure = '429'
+  rt.proxy.diagnose = async () => selected
+  rt.proxy.failover = async allowed => {
+    assert.ok(allowed())
+    moves++
+    selected = 'B'
+    return true
+  }
+  rt.status = async () => {
+    if (failure === 'quota') return { models: ['m'], windows: [], quotaError: 'TIMEOUT' }
+    if (selected === 'A' || failure === 'offline') throw Error(failure === 'offline' ? 'timeout' : failure)
+    rt.authenticated = true
+    return { models: ['m'], windows: [{}] }
+  }
+  const repair = () => networkControl(rt, { action: 'repair' })
+  for (failure of ['429', '401', 'quota']) assert.equal((await repair()).report.ok, false)
+  failure = 'timeout'
+  await networkControl(rt, { action: 'diagnose' })
+  config.proxy.isolated.autoFailover = false
+  await repair()
+  assert.equal(moves, 0)
+  config.proxy.isolated.autoFailover = true
+  const result = await repair()
+  assert.equal(moves, 1)
+  assert.equal(result.report.ok, true)
+  assert.equal(result.report.layers.length, 4)
+  assert.equal(result.report.layers[0].detail, 'B')
+  assert.match(result.report.actions.at(-1), /保留原首选节点/)
+  assert.equal(config.proxy.isolated.node, 'A')
+  failure = 'offline'
+  assert.equal((await repair()).report.ok, false)
+  assert.equal(moves, 2)
+  assert.equal(rt.switching, null)
 })

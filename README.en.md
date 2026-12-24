@@ -4,7 +4,7 @@ Select **ChatGPT (Yulia)** in DeepSeek Harness (DSH) to use the models exposed b
 
 ## Setup
 
-1. Use Node.js 20.12+ and a Codex version that supports isolated dynamic tools. Tested on Windows with Codex CLI 0.179.0.
+1. Use Node.js 20.12+ and a Codex version that supports isolated dynamic tools. Windows testing included Codex CLI 0.179.0. The 1.2.1 network and quota checks used 0.180.0-alpha.5.1.
 2. Sign in to ChatGPT in Codex. You can check the session with `codex login status`. API key accounts are rejected.
 3. In DSH Settings → Plugins, add the absolute path of the repository root, enable the plugin and hot reload.
 4. Pick a model under ChatGPT (Yulia). The ChatGPT subscription panel refreshes the catalog and quota windows. The badge shows remaining quota for this provider.
@@ -19,7 +19,13 @@ The subscription panel reuses ACP's diagnostic card and collapsible sections. Co
 
 Expand the proxy section to change modes, adjust the first response timeout, sync local nodes, test latency, drag nodes into priority order or switch the isolated node. Only the isolated sidecar can switch nodes automatically. Changes to the mode and priority save immediately. Custom addresses require explicit saving. Proxy credentials are masked in the panel and stored locally in the settings file. Set `autoRepair` to `false` to disable the single retry. The default thread limit is 12 and `queueTimeoutMs` defaults to 0.
 
-Set `proxy.isolated.allowSharedFallback` to `false` to require a verified isolated node. This limits the Codex child's NO_PROXY exceptions to loopback addresses. When the active node cannot be verified, the gateway refuses new requests. Shared fallback remains enabled by default.
+Set `proxy.isolated.allowSharedFallback` to `false` to require a verified isolated node. When the active node cannot be verified, the gateway refuses new requests. Shared fallback is enabled by default. Global mode follows the selected GLOBAL chain and rejects direct, blocked and unverified exits. Shared mode also supports a SOCKS5-only listener. With `proxy-providers`, update any local provider cache in Clash before syncing the isolated copy.
+
+Switching nodes cancels stale account and quota lookups. Active turns and pending tools block changes. With automatic failover enabled, an explicit repair can try one reachable isolated node if the account connection still fails. It keeps the saved preference. A missing quota, rate limit or login error alone will never trigger a switch. The first response timeout remains adjustable when automatic retry is off.
+
+The default `inherit` mode preserves the local Codex network settings. Other modes disable system proxy fallback for the plugin's child process. Gateway modes restrict `NO_PROXY` to loopback addresses. If Codex would overwrite the route using proxy settings in `$CODEX_HOME/.env`, the plugin creates a private temporary subdirectory under the original Codex home. It links the login, lock, configuration and instruction files and leaves the original `.env` alone. Other variables from that file must be supplied through the DSH environment. If file symlinks are unavailable or login uses only a keyring, choose `inherit` to avoid this conflict. Normal shutdown removes the temporary directory. Never share residual `dsh-gpt-yulia-*` directories after a forced exit.
+
+On replay the adapter preserves the order of text and images within each message. The initial window estimate is 128,000 tokens. The optional `contextWindow` limits the window reported to DSH and cannot increase the input budget.
 
 Run `npm test` offline. Use `npm run test:dsh:offline` with an installed DSH runtime and mock Codex. For custom paths set `DSH_LIB` to the unpacked `@deepseek-ai` directory or `DSH_ASAR` to the desktop archive. The archive loader uses Node's module hooks and was tested with Node 24.15.0 on Windows.
 

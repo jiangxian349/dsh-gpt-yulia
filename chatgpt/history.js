@@ -244,38 +244,46 @@ export async function userInput(messages, attachments, signal) {
   })
   const request = kept.findLast(m => m.role === 'user' && !isInjectedUserMessage(m) && !isCompactionCheckpointMessage(m))
   const lines = []
-  const images = []
+  const input = []
+  const flush = () => {
+    if (lines.length) input.push({ type: 'text', text: lines.splice(0).join('\n\n'), text_elements: [] })
+  }
   for (const msg of kept) {
+    let role = msg.role
+    if (msg.role === 'tool') role = 'tool result ' + toolCallIdOf(msg) + (msg.isError ? ' failed' : ' succeeded')
+    if (msg === request) role = 'latest user request'
+    else if (msg.role === 'user' && isInjectedUserMessage(msg)) role = 'context'
+    let label = kept.length === 1 && msg === request ? '' : '[' + role + ']\n'
     const parts = []
+    const appendText = beforeImage => {
+      if (parts.length || (beforeImage && label)) lines.push(label + parts.splice(0).join('\n'))
+      label = ''
+    }
     for (const block of msg.content ?? []) {
       if (block.type === 'text') parts.push(msg.role === 'tool' ? toolText(block.text) : block.text)
       if (block.type === 'tool-call') {
         const args = typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {})
         parts.push('[tool-call ' + block.name + ' ' + block.id + '] ' + args)
       }
-      if (block.type === 'image' && !block.offloaded) images.push(block)
+      if (block.type === 'image') {
+        // Keep interleaved text and pictures in the order DSH supplied them.
+        // Label historical image-only messages, but never add a fake user turn.
+        appendText(true)
+        flush()
+        const url = await readImage(block, attachments, signal)
+        input.push(url ? { type: 'image', url } : { type: 'text', text: '[image unavailable]', text_elements: [] })
+      }
       if (block.type === 'file') {
         let path
         try { path = await attachments?.fileHostPath?.(block.attachment) } catch { /* filename only */ }
         parts.push('[DSH file] ' + (path || block.attachment?.name || '(unavailable)'))
       }
     }
-    let role = msg.role
-    if (msg.role === 'tool') {
-      role = 'tool result ' + toolCallIdOf(msg) + (msg.isError ? ' failed' : ' succeeded')
-      if (!parts.length) parts.push('(no text)')
-    }
-    if (msg === request) role = 'latest user request'
-    else if (msg.role === 'user' && isInjectedUserMessage(msg)) role = 'context'
-    if (parts.length) lines.push((kept.length === 1 && msg === request ? '' : '[' + role + ']\n') + parts.join('\n'))
+    if (msg.role === 'tool' && label && !parts.length) parts.push('(no text)')
+    appendText(false)
   }
   if (trailingBatch(kept).results.length) lines.push('Continue from the recorded tool results. Do not repeat completed actions.')
-  const input = []
-  if (lines.length) input.push({ type: 'text', text: lines.join('\n\n'), text_elements: [] })
-  for (const image of images) {
-    const url = await readImage(image, attachments, signal)
-    input.push(url ? { type: 'image', url } : { type: 'text', text: '[image unavailable]', text_elements: [] })
-  }
+  flush()
   if (!input.length) throw new Error('没有可发送的消息或图片。')
   return input
 }
@@ -290,7 +298,7 @@ export function trailingBatch(messages) {
     if (msg.role === 'assistant') {
       const calls = msg.content.filter(b => b.type === 'tool-call')
       if (calls.length) return { calls, results }
-      break
+      // A progress update after a tool result does not begin a new operation.
     }
   }
   return { calls: [], results }

@@ -3,7 +3,7 @@ import { failure } from './rpc.js'
 const DEFAULT_WINDOW = 128_000
 const valid = n => Number.isSafeInteger(n) && n > 0
 export function contextLimits(config, reported, maxTokens) {
-  const physical = valid(reported) ? reported : config.contextWindow || DEFAULT_WINDOW
+  const physical = valid(reported) ? reported : DEFAULT_WINDOW
   // DSH basic compaction normally starts at 80% of the advertised capacity.
   // Advertise less than the physical size to leave room for its summarizer.
   const ceiling = valid(config.contextWindow) ? config.contextWindow : Infinity

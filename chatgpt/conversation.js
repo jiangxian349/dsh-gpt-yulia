@@ -125,17 +125,21 @@ export class Conversation {
       for (const msg of delta) {
         const key = toolCallIdOf(msg)
         const result = await cancellable(toolResult(msg, attachments, signal), signal)
+        if (this.closed) throw this.closed
         replies.push({ key, result })
       }
       this.occupied = checkBudget(replies.flatMap(r => r.result.contentItems), budget, this.occupied)
       for (const { key, result } of replies) {
         const op = this.calls.get(key)
         op.result = result
+        this.replayed?.add(op.signature)
         for (const id of op.ids) this.rpc.send({ id, result })
         this.calls.delete(key)
       }
     } else {
       const input = await cancellable(userInput(delta, attachments, signal), signal)
+      if (this.closed) throw this.closed
+      signal?.throwIfAborted()
       // Keep the recovery guard across tool handoffs within this Codex turn.
       this.replayed = replayed
       this.occupied = checkBudget(input, budget, this.occupied)
@@ -152,6 +156,10 @@ export class Conversation {
         }
         throw error
       })
+      if (this.closed) {
+        if (!this.rpc.closed) void this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: turn.id }, 5000).catch(() => {})
+        throw this.closed
+      }
       this.turnId = turn.id
     }
 

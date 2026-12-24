@@ -45,11 +45,13 @@ async function readSubscription(rpc, signal) {
   for (let n = 0; n < 2; n++) {
     try {
       const result = await rpc.request('account/rateLimits/read', {}, 18_000)
-      const codex = result.rateLimitsByLimitId?.codex
+      const matching = r => !r?.limitId || r.limitId === 'codex' ? r : undefined
+      const codex = matching(result.rateLimitsByLimitId?.codex)
+      const legacy = matching(result.rateLimits)
       const buckets = quotaWindows(codex)
       return {
-        planType: planType(codex?.planType) ?? planType(result.rateLimits?.planType),
-        windows: buckets.length ? buckets : quotaWindows(result.rateLimits),
+        planType: planType(codex?.planType) ?? planType(legacy?.planType),
+        windows: buckets.length ? buckets : quotaWindows(legacy),
       }
     } catch (error) {
       if (signal?.aborted || n || rpc.closed || !['TIMEOUT', 'TRANSPORT'].includes(describe(error).code)) throw error
@@ -105,12 +107,13 @@ export class Runtime {
       this.expires = 0
       this.statusCache = null
       if (params?.reason !== 'workspaceRoutingReady') {
-        if (this.authenticated || this.sessions.size || this.creating || this.waiting.size) {
-          this.accountEpoch++
-          const error = failure('INVALID_CREDENTIAL', 'Codex 登录状态已更改，请刷新模型和额度后重试。')
-          for (const waiter of this.waiting) waiter.finish(error)
-          for (const key of this.sessions.keys()) this.drop(key, error)
-        }
+        this.accountEpoch++
+        this.readingAccount = this.refreshing = this.checking = null
+        this.statusRead?.abort()
+        this.statusRead = null
+        const error = failure('INVALID_CREDENTIAL', 'Codex 登录状态已更改，请刷新模型和额度后重试。')
+        for (const waiter of this.waiting) waiter.finish(error)
+        for (const key of this.sessions.keys()) this.drop(key, error)
         this.authenticated = false
         this.catalog = undefined
         this.lastUsage = undefined
@@ -129,7 +132,10 @@ export class Runtime {
 
   async open() {
     const spec = await this.launch(this.config, this.proxy)
-    if (this.stopped) throw failure('ABORTED', '插件已卸载')
+    if (this.stopped) {
+      spec.cleanup?.()
+      throw failure('ABORTED', '插件已卸载')
+    }
     const rpc = this.rpc = new AppServer(spec, e => this.event(e), error => {
       this.authenticated = false
       this.expires = 0
@@ -155,35 +161,56 @@ export class Runtime {
     return this.opening
   }
 
-  async account(rpc, force = false) {
+  assertAccount(epoch) {
+    if (epoch !== this.accountEpoch) throw failure('INVALID_CREDENTIAL', '登录状态已更改，请刷新后重试。')
+  }
+
+  // Old operations may settle after a new login. Only their own references
+  // can be released, never those of the replacement account.
+  shared(key, start) {
+    if (this[key]) return this[key]
+    const task = start().finally(() => { if (this[key] === task) this[key] = null })
+    this[key] = task
+    return task
+  }
+
+  async account(rpc, force = false, signal) {
     if (this.authenticated && !force) return
-    if (!this.readingAccount) {
-      this.readingAccount = rpc.request('account/read', { refreshToken: false }).then(({ account }) => {
-        this.authenticated = account?.type === 'chatgpt'
-        if (!this.authenticated) {
-          throw failure('INVALID_CREDENTIAL', '请在 Codex 中使用 ChatGPT 帐号登录（codex login），然后刷新。此插件不使用 API Key。')
-        }
-        return planType(account.planType)
-      }).finally(() => { this.readingAccount = null })
-    }
-    return this.readingAccount
+    const epoch = this.accountEpoch
+    return this.shared('readingAccount', async () => {
+      const read = () => cancellable(rpc.request('account/read', { refreshToken: false }), signal)
+      const { account } = await read().catch(error => {
+        this.assertAccount(epoch)
+        // Codex may still be discovering the workspace on its first read.
+        // Only the settings lookup retries here. Generation has its own policy.
+        if (!force || signal?.aborted || this.stopped || rpc.closed || describe(error).code !== 'TIMEOUT' ||
+            !/workspace routing discovery timed out/i.test(error.message)) throw error
+        return read()
+      })
+      this.assertAccount(epoch)
+      if (signal?.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
+      this.authenticated = account?.type === 'chatgpt'
+      if (!this.authenticated) {
+        throw failure('INVALID_CREDENTIAL', '请在 Codex 中使用 ChatGPT 帐号登录（codex login），然后刷新。此插件不使用 API Key。')
+      }
+      return planType(account.planType)
+    })
   }
 
   async models(force = false) {
     if (!force && this.expires > Date.now()) return this.catalog
-    if (!this.refreshing) {
-      this.refreshing = this.fetchModels().finally(() => { this.refreshing = null })
-    }
-    return this.refreshing
+    return this.shared('refreshing', () => this.fetchModels())
   }
 
   async fetchModels() {
     const rpc = await this.connect()
+    const epoch = this.accountEpoch
     const catalog = new Map()
     const seen = new Set()
     let cursor
     do {
       const page = await rpc.request('model/list', { modelProvider: 'openai', includeHidden: false, cursor })
+      this.assertAccount(epoch)
       for (const model of page.data) {
         if (!model.hidden && (model.model || model.id)) catalog.set(model.model || model.id, model)
       }
@@ -220,15 +247,35 @@ export class Runtime {
   async status(force) {
     if (this.switching) await this.switching.catch(() => {})
     if (!force && this.statusCache?.expires > Date.now()) return this.withDiagnostics(this.statusCache.data)
-    if (!this.checking) this.checking = this.check(force).finally(() => { this.checking = null })
-    return this.checking
+    return this.shared('checking', () => this.check(force))
   }
 
   async check(force) {
     const rpc = await this.connect()
-    const accountPlan = await this.account(rpc, true)
     const epoch = this.accountEpoch
+    // A slow account or quota read on a broken node must not trap the user
+    // on that route. Generations and pending tools still block a switch.
+    const read = this.statusRead = new AbortController()
+    try {
+      return await this.readStatus(rpc, force, epoch, read.signal)
+    } catch (error) {
+      this.assertAccount(epoch)
+      if (read.signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
+      if (describe(error).code === 'TIMEOUT' && /workspace routing discovery timed out/i.test(error.message)) {
+        throw failure('TIMEOUT', 'Codex 连接工作区超时，请展开「代理与节点优先级」切换节点后重试。')
+      }
+      throw error
+    } finally {
+      if (this.statusRead === read) this.statusRead = null
+    }
+  }
+
+  async readStatus(rpc, force, epoch, signal) {
+    const accountPlan = await this.account(rpc, true, signal)
+    this.assertAccount(epoch)
+    if (signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
     const models = await this.models(force)
+    this.assertAccount(epoch)
     const data = {
       ok: true, planType: accountPlan, models: [...models.values()].map(m => modelInfo(m).name),
       modelDetails: [...models.values()].map(m => ({
@@ -239,20 +286,17 @@ export class Runtime {
       warning: '',
       windows: [],
     }
-    // A slow, read-only quota request on a broken node must not block switching
-    // to a working one. Never interrupt a generation or tool exchange here.
-    const quota = this.quotaRead = new AbortController()
     try {
-      const subscription = await cancellable(readSubscription(rpc, quota.signal), quota.signal)
+      const subscription = await cancellable(readSubscription(rpc, signal), signal)
       data.planType = subscription.planType ?? accountPlan
       data.windows = subscription.windows
     } catch (error) {
-      if (quota.signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新额度。')
+      this.assertAccount(epoch)
+      if (signal.aborted) throw error
       data.quotaError = describe(error).code
       data.warning = [data.warning, '暂时无法获取订阅额度。'].filter(Boolean).join(' ')
-    } finally {
-      this.quotaRead = null
     }
+    if (signal.aborted) throw failure('ABORTED', '线路已更新，请重新刷新。')
     if (epoch !== this.accountEpoch || rpc.closed) throw failure('INVALID_CREDENTIAL', '连接已更改，请重新刷新。')
     this.statusCache = { data, expires: Date.now() + (data.windows.length ? 60_000 : 5_000) }
     return this.withDiagnostics(data)
@@ -290,6 +334,9 @@ export class Runtime {
   reserveThread(signal) {
     signal?.throwIfAborted()
     if (this.stopped) throw failure('ABORTED', '插件已卸载')
+    // Rebuilding a session may just have released a slot. Serve the oldest
+    // waiter before queuing this request, even if the queue was full.
+    if (this.waiting.size) this.admitWaiting()
     if (!this.waiting.size && this.tryReserve()) return
     const delay = this.config.queueTimeoutMs
     if (!delay || this.waiting.size >= 4 * this.maxThreads) {
@@ -336,18 +383,20 @@ export class Runtime {
   async *attempt(key, options, request, state) {
     const { signal, model, purpose = 'main', reasoningEffort } = options
     const rpc = await cancellable(this.connect(), signal)
+    const epoch = state.epoch ??= this.accountEpoch
+    this.assertAccount(epoch)
     await cancellable(this.account(rpc), signal)
-    const { messages, system, signature, tools, budget, batch } = request
+    this.assertAccount(epoch)
+    const { messages, system, signature, tools, budget } = request
     let session = this.sessions.get(key)
     let delta = session?.extension(messages, signature, PROVIDER)
     let replayed
     if (!delta) {
       this.drop(key)
-      const epoch = this.accountEpoch
       await this.reserveThread(signal)
       try {
         if (this.stopped || signal?.aborted) throw failure('ABORTED', '请求已取消')
-        if (epoch !== this.accountEpoch) throw failure('INVALID_CREDENTIAL', '登录状态已更改，请重试。')
+        this.assertAccount(epoch)
         session = await this.create(rpc, model, signature, system, tools, signal, budget)
       } finally {
         this.creating--
@@ -359,7 +408,10 @@ export class Runtime {
       }
       this.sessions.set(key, session)
       this.threads.set(session.threadId, session)
-      if (batch.calls.length) replayed = completedOperations(messages)
+      if (purpose === 'main') {
+        const completed = completedOperations(messages)
+        if (completed.size) replayed = completed
+      }
       delta = messages
     }
     const first = this.config.firstTimeout === 0 ? this.config.timeout : this.config.firstTimeout ?? 45_000
@@ -415,25 +467,29 @@ export class Runtime {
         }
       }
       const state = { emitted: false }
-      const request = { messages, system, signature, tools, budget, batch, window }
+      const request = { messages, system, signature, tools, budget, window }
       const afterTool = Boolean(pending?.size || batch.results.length || batch.calls.length)
-      let kind
+      let kind, recovery
       for (let attempt = 0; ; attempt++) {
         try {
+          if (this.switching) await cancellable(this.switching.catch(() => {}), signal)
+          signal?.throwIfAborted()
           kind = yield* this.attempt(key, options, request, state)
+          if (recovery) this.log(true, recovery.code + ' · ' + recovery.action + '，已恢复')
           break
         } catch (error) {
+          if (state.epoch != null) this.assertAccount(state.epoch)
           const { code } = describe(error)
           if (this.config.autoRepair === false || attempt || afterTool || state.emitted || this.stopped || signal?.aborted ||
             !['TIMEOUT', 'TRANSPORT'].includes(code) || error.code === 'ENOENT') throw error
           this.drop(key)
           this.stats.recoveries++
-          this.lastRecovery = { at: Date.now(), code, action: '重建独立会话，重试一次' }
+          recovery = this.lastRecovery = { at: Date.now(), code, action: '重建独立会话，重试一次' }
           this.statusCache = null
           if (this.locks.size === 1 && ![...this.sessions.values()].some(s => s.calls.size)) {
-            await cancellable(this.recover(signal), signal)
+            await cancellable(this.recover(signal, recovery), signal)
           }
-          this.log(true, code + ' · ' + this.lastRecovery.action)
+          if (state.epoch != null) this.assertAccount(state.epoch)
           signal?.throwIfAborted()
         }
       }
@@ -460,31 +516,43 @@ export class Runtime {
     }
   }
 
-  async recover(signal) {
+  async recover(signal, recovery) {
     if (this.config.proxy.mode === 'clash_isolated') {
-      const moved = await this.proxy.failover(() => !this.stopped && !signal?.aborted && this.locks.size === 1 &&
-        ![...this.sessions.values()].some(s => s.calls.size)).catch(() => null)
-      if (moved) this.lastRecovery.action = '已切换独享节点，重试一次'
+      // New turns must not open a tunnel between the controller PUT and its
+      // read-back. Share the manual network gate until selection has settled,
+      // including when the initiator was cancelled during the switch.
+      if (!this.switching && !this.probing && !this.checking && !this.refreshing) {
+        this.switching = this.proxy.failover(() => !this.stopped && !signal?.aborted && this.locks.size === 1 &&
+          this.lastRecovery === recovery && ![...this.sessions.values()].some(s => s.calls.size))
+        try {
+          if (await this.switching.catch(() => false)) recovery.action = '已切换独享节点，重试一次'
+        } finally {
+          this.switching = null
+          this.statusCache = null
+        }
+      }
     } else if (['custom', 'clash_shared'].includes(this.config.proxy.mode)) {
       const reachable = await this.proxy.diagnose().then(() => true, () => false)
-      this.lastRecovery.action = reachable ? '代理端口可达，重建会话重试一次' : '代理检查失败，重试一次，请核对代理设置'
+      recovery.action = reachable ? '代理端口可达，重建会话重试一次' : '代理检查失败，重试一次，请核对代理设置'
     }
     // A timed-out server may still be running other threads. Reset only a
     // completely idle server. Disconnects are otherwise detected by AppServer.
-    if (!signal?.aborted && !this.sessions.size && this.locks.size === 1 && !this.checking && !this.refreshing && !this.readingAccount) {
+    if (this.lastRecovery === recovery && !signal?.aborted && !this.sessions.size && this.locks.size === 1 && !this.checking && !this.refreshing && !this.readingAccount) {
       this.rpc?.close()
     }
   }
 
   async close() {
     this.stopped = true
+    this.statusRead?.abort()
     clearInterval(this.sweep)
-    for (const waiter of this.waiting) waiter.finish(failure('ABORTED', '插件已卸载'))
+    const reason = failure('ABORTED', '插件已卸载')
+    for (const waiter of this.waiting) waiter.finish(reason)
     await this.switching?.catch(() => {})
-    for (const key of this.sessions.keys()) this.drop(key)
-    this.rpc?.close()
+    for (const key of this.sessions.keys()) this.drop(key, reason)
+    this.rpc?.close(reason)
     await this.opening?.catch(() => {})
-    await this.proxy.close()
+    await Promise.all([this.proxy.close(), this.rpc?.waitForDisposal?.()])
   }
 }
 

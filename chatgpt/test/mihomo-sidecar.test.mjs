@@ -114,9 +114,10 @@ test('reapStaleSidecar only kills orphan PID whose command line matches our isol
     const pidFile = join(isoDir, 'sidecar.pid.json')
 
     // Case 1: PID reused by unrelated process (e.g. main Clash Verge) -> MUST NOT kill
-    writeFileSync(pidFile, JSON.stringify({ pid: 4242, isolatedDir: isoDir }), 'utf8')
+    writeFileSync(pidFile, JSON.stringify({ pid: 4242, ownerPid: 12, isolatedDir: isoDir }), 'utf8')
     const killed1 = []
     const r1 = await reapStaleSidecar({
+      isLive: pid => pid === 4242,
       pidFile,
       isolatedDir: isoDir,
       inspectCmdlineFn: async () => 'C:\\Program Files\\Clash Verge\\verge-mihomo.exe -d C:\\AppData\\clash-verge',
@@ -127,9 +128,10 @@ test('reapStaleSidecar only kills orphan PID whose command line matches our isol
     assert.equal(existsSync(pidFile), false)
 
     // Case 2: PID belongs to our isolated sidecar -> MUST kill cleanly
-    writeFileSync(pidFile, JSON.stringify({ pid: 5252, isolatedDir: isoDir }), 'utf8')
+    writeFileSync(pidFile, JSON.stringify({ pid: 5252, ownerPid: 12, isolatedDir: isoDir }), 'utf8')
     const killed2 = []
     const r2 = await reapStaleSidecar({
+      isLive: pid => pid === 5252,
       pidFile,
       isolatedDir: isoDir,
       inspectCmdlineFn: async () => `verge-mihomo.exe -d "${isoDir}" -f "${join(isoDir, 'runtime.yaml')}"`,
@@ -138,6 +140,19 @@ test('reapStaleSidecar only kills orphan PID whose command line matches our isol
     assert.equal(r2.killed, true)
     assert.deepEqual(killed2, [5252])
     assert.equal(existsSync(pidFile), false)
+
+    for (const ownerPid of [undefined, process.pid]) {
+      const record = JSON.stringify({ pid: 4242, ownerPid, isolatedDir: isoDir })
+      writeFileSync(pidFile, record)
+      const result = await reapStaleSidecar({
+        pidFile, isolatedDir: isoDir, isLive: () => true,
+        inspectCmdlineFn: async () => 'mihomo -d ' + isoDir + ' -f ' + join(isoDir, 'runtime.yaml'),
+        killFn: pid => killed2.push(pid),
+      })
+      assert.equal(result.inUse, true)
+      assert.equal(readFileSync(pidFile, 'utf8'), record)
+      assert.deepEqual(killed2, [5252])
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -438,4 +453,46 @@ test('Mihomo can report a working controller with a closed listener, repair once
     assert.equal((await sidecar.ensureStarted()).ok, false)
     assert.equal(attempts, 5)
   } finally { await sidecar.stop() }
+})
+
+test('inline provider layout isolates quoted paths and keeps nested fields, URLs and existing groups', () => {
+  const sourceDir = join(process.cwd(), 'mock')
+  const isolatedDir = join(sourceDir, 'sidecar')
+  const path = join(sourceDir, 'node, #1.yaml')
+  for (const inline of [true, false]) {
+    const fields = '{type: http, path: "node, #1.yaml", interval: 900, url: "https://example.invalid/list?a=1,b#c", health-check: {interval: 100}}'
+    const entry = '"P,1": ' + fields
+    const source = (inline ? 'proxy-providers: {' + entry + '}' : 'proxy-providers:\n  ' + entry) +
+      ' # comment\nproxy-groups: [{name: DSH-GPT-Providers, type: select, use: ["P,1"]}]'
+    const result = sanitizeClashYamlForSidecar(source, {
+      sourceDir, isolatedDir, mixedPort: 1234,
+      existsFn: value => value === path, mkdirFn() {}, copyFileFn() {},
+    })
+    assert.equal(result.copiedProviders.length, 1)
+    assert.equal(result.copiedProviders[0].src, path)
+    assert.equal(result.copiedProviders[0].dest, join(isolatedDir, 'providers', '1-node___1.yaml'))
+    assert.match(result.yaml, /interval: 0, url: "https:\/\/example.invalid\/list\?a=1,b#c"/)
+    assert.match(result.yaml, /health-check: \{interval: 100\}/)
+    assert.match(result.yaml, /# comment/)
+    assert.match(result.yaml, /include-all-providers: true/)
+    assert.notEqual(result.providerGroup, 'DSH-GPT-Providers')
+    assert.match(result.yaml, /name: DSH-GPT-Providers, type: select/)
+  }
+})
+
+test('block provider isolation leaves nested health checks and transport paths untouched', () => {
+  const source = [
+    'proxy-providers:', '  main:', '    type: file', '    path: cache.yaml', '    interval: 600',
+    '    health-check:', '      enable: true', '      interval: 180',
+    '  other:', '      type: inline', '      payload:', '        - name: example',
+    '          ws-opts:', '            path: /example', '      interval: 500',
+  ].join('\n')
+  const result = sanitizeClashYamlForSidecar(source, {
+    sourceDir: process.cwd(), isolatedDir: join(process.cwd(), 'iso'), mixedPort: 1234,
+    existsFn: path => path === join(process.cwd(), 'cache.yaml'), mkdirFn() {}, copyFileFn() {},
+  })
+  assert.equal(result.copiedProviders.length, 1)
+  assert.equal(result.yaml.match(/interval: 0/g)?.length, 2)
+  assert.match(result.yaml, /interval: 180/)
+  assert.match(result.yaml, /path: \/example/)
 })
