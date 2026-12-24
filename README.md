@@ -6,9 +6,9 @@
 
 ## 本地安装
 
-1. 准备 DeepSeek Harness 和支持 `isolatedDynamicTools` 与 `thread/inject_items` 的 Codex。1.3.0 在 Windows、DSH 0.3.0-rc.5 和 Codex CLI 0.180.0-alpha.5.1 上验证。开发环境使用 Node.js 20.12 以上。
+1. 准备 DeepSeek Harness 和支持 `isolatedDynamicTools` 与 `thread/inject_items` 的 Codex。1.3.1 在 Windows、DSH 0.3.0-rc.5 和 Codex CLI 0.180.0-alpha.5.1 上验证。开发环境使用 Node.js 20.12 以上。
 2. 确保 Codex 已使用 ChatGPT 账号登录。终端里可用 `codex login status` 检查，未登录时运行 `codex login`。插件不接收 API Key，也不需要粘贴 Cookie 或令牌。
-3. [下载源码 ZIP](https://github.com/jiangxian349/dsh-gpt-yulia/archive/refs/heads/main.zip) 并解压，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
+3. [下载 1.3.1 安装包](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v1.3.1/dsh-gpt-yulia-1.3.1.zip) 并解压到独立目录，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
 4. 在模型菜单选择 **ChatGPT (Yulia)** 下的模型和思考强度。打开「设置 → ChatGPT 订阅」可以刷新模型列表和可用额度。
 
 插件的 provider 为 `chatgpt-yulia`，可与 `dsh-acp-yulia` 共存。模型、思考档位和额度窗口由 Codex 动态报告，实际可用范围取决于当前账号。输入框徽章显示剩余百分比，悬停可看重置时间。未返回额度时仍可尝试对话。
