@@ -65,7 +65,7 @@ async function savePolicy(runtime, request) {
 }
 
 function busy(runtime) {
-  return runtime.locks.size || runtime.opening || runtime.refreshing || (!runtime.statusRead && (runtime.checking || runtime.readingAccount)) ||
+  return runtime.locks.size || runtime.opening || (!runtime.statusRead && (runtime.checking || runtime.readingAccount || runtime.refreshing)) ||
     [...runtime.sessions.values()].some(s => s.calls.size)
 }
 
@@ -75,7 +75,7 @@ async function diagnose(runtime, repair) {
   const add = (label, status, detail) => layers.push({ label, status, detail })
   if (repair) {
     if (busy(runtime)) throw new Error('请等待生成、工具或刷新结束后再修复。')
-    runtime.statusRead?.abort()
+    runtime.cancelStatus()
     runtime.proxy.invalidateCache()
     runtime.proxy.gateway.resetActiveTunnels('manual-repair')
     runtime.rpc?.close()
@@ -180,12 +180,13 @@ async function change(runtime, request) {
     throw error
   }
   runtime.config.proxy = next
-  runtime.statusRead?.abort()
+  const stalledRead = runtime.statusRead && (runtime.readingAccount || runtime.refreshing) && !runtime.sessions.size
+  runtime.cancelStatus()
   runtime.statusCache = null
   manager.invalidateCache()
-  if (strictIsolated(prev) !== strictIsolated(next) ||
+  if (stalledRead || strictIsolated(prev) !== strictIsolated(next) ||
       (prev.mode !== next.mode && [prev.mode, next.mode].some(m => ['inherit', 'direct'].includes(m)))) {
-    // Recreate our idle child when the gateway or its NO_PROXY rules change.
+    // Do not queue the new login behind an unresponsive workspace lookup.
     runtime.rpc?.close()
   }
   manager.gateway.resetActiveTunnels('network-settings')
@@ -208,7 +209,7 @@ export async function networkControl(runtime, request) {
     runtime.switching = action === 'sync' ? runtime.proxy.syncNodes() : change(runtime, request)
     try {
       notice = await runtime.switching || '已保存并应用'
-      runtime.statusRead?.abort()
+      if (action === 'sync') runtime.cancelStatus()
     } finally {
       runtime.switching = null
       runtime.statusCache = null

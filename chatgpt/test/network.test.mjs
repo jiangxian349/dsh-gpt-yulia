@@ -396,3 +396,160 @@ test('manual repair may retry an unreachable isolated route once, retaining the 
   assert.equal(moves, 2)
   assert.equal(rt.switching, null)
 })
+
+test('a cold account timeout restarts the idle child on one alternate node and keeps the saved preference', async t => {
+  const config = { proxy: { mode: 'clash_isolated', isolated: { node: 'A', autoFailover: true } } }
+  const rt = new Runtime({}, config)
+  t.after(() => rt.close())
+  const events = []
+  let next = false
+  const rpc = { async request(method, _, timeout) {
+    events.push(method)
+    if (method === 'account/read') {
+      assert.ok(timeout <= 6000)
+      if (!next) throw Object.assign(new Error('等待 Codex account/read 超时'), { code: 'TIMEOUT' })
+      return { account: { type: 'chatgpt', planType: 'prolite' } }
+    }
+    if (method === 'model/list') {
+      assert.ok(timeout <= 7000)
+      return { data: [{ model: 'example' }] }
+    }
+    assert.equal(method, 'account/rateLimits/read')
+    assert.ok(timeout <= 5000)
+    return { rateLimits: { primary: { windowDurationMins: 10080, usedPercent: 20 } } }
+  } }
+  rt.connect = async () => {
+    events.push('connect')
+    return rt.rpc = { ...rpc, close() { events.push('close'); this.closed = true } }
+  }
+  rt.proxy.failover = async allowed => {
+    assert.ok(allowed())
+    events.push('switch')
+    next = true
+    rt.proxy.recordRoute({ mode: 'http', activeNode: 'B' })
+    return true
+  }
+  const [status, second] = await Promise.all([rt.status(true), rt.status(false)])
+  assert.equal(status, second)
+  assert.deepEqual(events.slice(0, 6), ['connect','account/read','switch','close','connect','account/read'])
+  assert.equal(events.filter(e => e === 'switch').length, 1)
+  assert.equal(status.route.activeNode, 'B')
+  assert.equal(status.windows[0].remaining, 80)
+  assert.equal(status.planType, 'prolite')
+  assert.deepEqual(status.models, ['example'])
+  assert.equal(config.proxy.isolated.node, 'A')
+  assert.equal(rt.switching, null)
+  assert.equal(rt.checking, null)
+  assert.equal(rt.statusRead, null)
+})
+
+test('cold status never moves an active session, an opted-out route, a diagnosis or a credentials error', async t => {
+  const rt = new Runtime({}, { proxy: { mode: 'clash_isolated', isolated: {} } })
+  t.after(() => rt.close())
+  let attempts = 0, switches = 0, message = 'workspace routing discovery timed out'
+  rt.proxy.failover = async () => { switches++; return true }
+  rt.connect = async () => ({ async request() { attempts++; throw Error(message) } })
+  const read = () => assert.rejects(rt.status(true))
+  rt.locks.add('busy')
+  await read()
+  rt.locks.clear()
+  rt.probing = true
+  await read()
+  rt.probing = false
+  rt.config.autoRepair = false
+  await read()
+  rt.config.autoRepair = true
+  rt.config.proxy.isolated.autoFailover = false
+  await read()
+  rt.config.proxy.isolated.autoFailover = true
+  for (message of ['429','401','403']) await read()
+  assert.equal(attempts, 7)
+  assert.equal(switches, 0)
+  message = 'workspace routing discovery timed out'
+  await read()
+  assert.equal(attempts, 9)
+  assert.equal(switches, 1)
+  assert.equal(rt.switching, null)
+})
+
+test('catalog and quota queries overlap after authentication, quota timeouts never change a verified node', { timeout: 2000 }, async t => {
+  const rt = new Runtime({}, { proxy: { mode: 'clash_isolated', isolated: {} } })
+  t.after(() => rt.close())
+  let release, switched = false
+  const ready = new Promise(resolve => { release = resolve })
+  rt.proxy.failover = async () => { switched = true; return true }
+  rt.connect = async () => ({ async request(method) {
+    if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'pro' } }
+    if (method === 'model/list') { release(); return { data: [{ model: 'm' }] } }
+    await ready
+    throw Error('timeout')
+  } })
+  const status = await rt.status(true)
+  assert.deepEqual(status.models, ['m'])
+  assert.equal(status.quotaError, 'TIMEOUT')
+  assert.equal(switched, false)
+})
+
+test('manual switching also supersedes a hung settings catalog, and ignores a late page on the old route', { timeout: 3000 }, async t => {
+  const dir = mkdtempSync(join(process.cwd(), 'network-test-'))
+  const file = join(dir, 'settings.local.json')
+  const rt = new Runtime({}, settings({ DSH_GPT_LOCAL_FILE: file }))
+  t.after(async () => { await rt.close(); rmSync(dir, { recursive: true, force: true }) })
+  let release, entered, reads = 0
+  const pending = new Promise(resolve => { entered = resolve })
+  rt.connect = async () => ({ async request(method) {
+    if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'pro' } }
+    if (method === 'model/list') {
+      if (++reads === 1) return new Promise(resolve => { release = resolve; entered() })
+      return { data: [{ model: 'fresh' }] }
+    }
+    return {}
+  } })
+  const old = assert.rejects(rt.status(true), { code: 'ABORTED' })
+  await pending
+  assert.equal(rt.diagnostics().runtime.checking, 'models')
+  await networkControl(rt, { action: 'save', mode: 'direct' })
+  const next = await rt.status(true)
+  await old
+  release({ data: [{ model: 'stale' }] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(next.models, ['fresh'])
+  assert.deepEqual([...rt.catalog.keys()], ['fresh'])
+  assert.equal(rt.checking, null)
+})
+
+test('a concurrent DSH catalog read can finish before cold recovery and a newly active turn prevents switching', { timeout: 3000 }, async t => {
+  for (const busy of [true, false]) {
+    const rt = new Runtime({}, { proxy: { mode: 'clash_isolated', isolated: {} } })
+    t.after(() => rt.close())
+    let release, switched = 0
+    rt.connect = async () => ({ async request(method) {
+      if (method === 'model/list') {
+        if (!switched) return new Promise(resolve => { release = resolve })
+        return { data: [{ model: 'fresh' }] }
+      }
+      if (method === 'account/read') {
+        if (!switched) throw Error('workspace routing discovery timed out')
+        return { account: { type: 'chatgpt' } }
+      }
+      return {}
+    } })
+    rt.proxy.failover = async allowed => {
+      assert.ok(allowed())
+      switched++
+      return true
+    }
+    const catalog = rt.models()
+    const status = rt.status(true)
+    const result = busy ? assert.rejects(status, { code: 'TIMEOUT' }) : status
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(switched, 0)
+    if (busy) rt.locks.add('new-turn')
+    release({ data: [{ model: 'old' }] })
+    assert.ok((await catalog).has('old'))
+    const data = await result
+    assert.equal(switched, busy ? 0 : 1)
+    if (!busy) assert.deepEqual(data.models, ['fresh'])
+    rt.locks.clear()
+  }
+})

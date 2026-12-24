@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     const listeners = new Set()
     let snapshot = { busy: false, data: null, error: '', at: 0 }
     let task
+    let statusController
     let timer
 
     function publish(patch) {
@@ -13,12 +14,34 @@ window.__ModuleLoader__.load({
       for (const listener of listeners) listener()
     }
 
-    async function post(route, body) {
+    // Some desktop transports can leave fetch() or res.json() pending across
+    // a reload. Bound both stages even if the transport ignores AbortSignal.
+    async function post(route, body, controller = new window.AbortController()) {
+      const { signal } = controller
+      const timeout = route === 'status' ? 25_000 : body.action === 'read' ? 10_000 : 40_000
+      let cancel
+      const aborted = new Promise((_, reject) => {
+        cancel = () => reject(Object.assign(new Error(route === 'status'
+          ? '连接检查超时，可切换节点或点击「诊断并修复」。'
+          : '操作等待超时，请刷新确认当前状态。'), { retryRoute: route === 'status' }))
+        signal.addEventListener('abort', cancel, { once: true })
+      })
+      const deadline = window.setTimeout(() => controller.abort(), timeout)
+      try {
+        return await Promise.race([fetchJson(route, body, signal), aborted])
+      } finally {
+        window.clearTimeout(deadline)
+        signal.removeEventListener('abort', cancel)
+      }
+    }
+
+    async function fetchJson(route, body, signal) {
       // HMR briefly removes both Fetch routes. Only repeat read-only queries.
       const readOnly = route === 'status' || body.action === 'read'
       for (let i = 0; ; i++) {
+        if (signal.aborted) throw new Error('操作已取消')
         const res = await fetch('/api/dsh-gpt-yulia/' + route, {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
         })
         if (res.status === 404) {
           if (readOnly && i < 2) {
@@ -29,23 +52,36 @@ window.__ModuleLoader__.load({
         }
         if (res.status === 403) throw new Error('仅 DSH 本机所有者可以访问 ChatGPT 插件设置。')
         const data = await res.json().catch(() => null)
-        if (!res.ok || !data?.ok) throw new Error(data?.error || 'DSH 插件接口响应异常（HTTP ' + res.status + '）。')
+        if (!res.ok || !data?.ok) {
+          const error = new Error(data?.error || 'DSH 插件接口响应异常（HTTP ' + res.status + '）。')
+          error.retryRoute = data?.retryRoute === true
+          throw error
+        }
         return data
       }
     }
 
+    function retireRefresh() {
+      task = null
+      statusController?.abort()
+      statusController = null
+    }
+
     function refresh(force = false, newRoute = false) {
       if (task && !newRoute) return task
-      publish({ busy: true })
+      retireRefresh()
+      statusController = new window.AbortController()
+      publish({ busy: true, error: '', retryRoute: false, ...(newRoute ? { data: null } : {}) })
       const request = (async () => {
         try {
-          const data = await post('status', { force })
+          const data = await post('status', { force }, statusController)
           if (task === request) publish({ data, error: '', at: Date.now() })
         } catch (error) {
-          if (task === request) publish({ data: null, error: error.message || '连接失败' })
+          if (task === request) publish({ data: null, error: error.message || '连接失败', retryRoute: error.retryRoute })
         } finally {
           if (task === request) {
             task = null
+            statusController = null
             publish({ busy: false })
           }
         }
@@ -459,16 +495,16 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button',
               className: 'dsh-gpt-btn',
-              disabled: doc.busy,
+              disabled: doc.networkBusy,
               onClick: () => doc.handleRunDoctor('check'),
-              style: btnStyle(doc.busy),
+              style: btnStyle(doc.networkBusy),
             }, doc.runningAction === 'check' ? '诊断中…' : '立即诊断'),
             h('button', {
               type: 'button',
               className: 'dsh-gpt-btn',
-              disabled: doc.busy,
+              disabled: doc.networkBusy,
               onClick: () => doc.handleRunDoctor('repair'),
-              style: btnStyle(doc.busy),
+              style: btnStyle(doc.networkBusy),
             }, doc.runningAction === 'repair' ? '修复中…' : '诊断并修复')),
         }, '诊断与修复'),
 
@@ -504,6 +540,14 @@ window.__ModuleLoader__.load({
           }),
 
           h(NoticeBox, { notice: doc.doctorNotice }),
+          doc.alternate && h(NoticeBox, {
+            notice: { kind: 'warn', text: '当前线路响应较慢，可以直接换线。' },
+            action: h('button', {
+              type: 'button', className: 'dsh-gpt-btn', disabled: doc.networkBusy,
+              onClick: () => doc.handleSelectNode(doc.alternate),
+              style: { ...miniBtnStyle(doc.networkBusy), maxWidth: '100%', overflowWrap: 'anywhere' },
+            }, '切换到 ' + doc.alternate),
+          }),
 
           /* 4-layer diagnostic details — hidden by default until expanded or freshly run */
           report && doc.detailsOpen && h('div', {
@@ -730,7 +774,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { minWidth: 0 } },
               h('div', { style: { fontWeight: 500 } }, '节点异常时按下方优先级自动切换独享节点'),
               h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '对话连接失败或点击「诊断并修复」仍无法连接时，按优先级试用可达节点，保留原首选节点。')),
+                '首次验证账号超时、对话连接失败或手动修复时，可按优先级试用其他独享节点，保留原首选节点。')),
             h('input', {
               type: 'checkbox',
               checked: doc.clashEnabled,
@@ -981,9 +1025,10 @@ window.__ModuleLoader__.load({
     }
 
     // Adapt ChatGPT's owner-only network API to the ACP panel components.
-    function useDoctorController({ data, error, busy: refreshing }) {
+    function useDoctorController({ data, error, retryRoute, busy: refreshing }) {
       const [info, setInfo] = React.useState(null)
       const [loadError, setLoadError] = React.useState('')
+      const [slow, setSlow] = React.useState(false)
       const [pending, setPending] = React.useState(null)
       const [result, setResult] = React.useState(null)
       const [detailsOpen, setDetailsOpen] = React.useState(false)
@@ -995,6 +1040,11 @@ window.__ModuleLoader__.load({
       const lock = React.useRef(false)
       const reread = React.useRef(null)
       const busy = !!pending || refreshing
+      React.useEffect(() => {
+        if (!refreshing) { setSlow(false); return }
+        const timer = window.setTimeout(() => setSlow(true), 3000)
+        return () => window.clearTimeout(timer)
+      }, [refreshing])
 
       async function act(action, params = {}) {
         if (lock.current) return
@@ -1013,8 +1063,10 @@ window.__ModuleLoader__.load({
           }
           if (diagnostic) {
             setDetailsOpen(true)
-            if (next.status) publish({ data: next.status, error: '', at: Date.now() })
-            else if (next.report) publish({ data: null, error: next.report.summary })
+            if (next.status || next.report) {
+              retireRefresh()
+              publish({ busy: false, data: next.status || null, error: next.status ? '' : next.report.summary, retryRoute: false, at: Date.now() })
+            }
           }
           if (change) {
             setEditing(false)
@@ -1090,12 +1142,16 @@ window.__ModuleLoader__.load({
       const saveNotice = notice('policy', 'priority')
       const report = current?.report
       const connected = data && !error
+      const alternate = ((refreshing && slow) || retryRoute) && info?.mode === 'clash_isolated' && !fallbackUsed &&
+        nodeOrder.find(name => !nodeMetaByName.get(name)?.active && !disabledSet.has(name))
+      const checking = current?.runtime?.connected
+        ? label + ' · 正在验证 ChatGPT 登录、模型和额度…' : '正在启动本机 Codex…'
       return {
-        current, route, info, busy, networkBusy: !!pending, loadError, reload: () => act('read'),
+        current, route, info, busy, alternate, networkBusy: !!pending, loadError, reload: () => act('read'),
         report, history: current?.history || [], detailsOpen, setDetailsOpen,
         tone: error ? COLOR_ERR : !connected ? COLOR_MUTED : data.warning ? COLOR_WARN : COLOR_OK,
         latestIssue: report?.ok && (error || data?.warning || route.warning),
-        summary: error || data?.warning || (connected ? label + ' · Codex 运行中' : '正在读取连接状态…'),
+        summary: error || data?.warning || (connected ? label + ' · Codex 运行中' : checking),
         runningAction: action === 'diagnose' ? 'check' : action,
         handleRunDoctor: kind => act(kind === 'check' ? 'diagnose' : 'repair'),
         doctorNotice: notice('diagnose', 'repair'),
@@ -1165,19 +1221,20 @@ window.__ModuleLoader__.load({
       const { context, stats, lastFailure } = runtime || {}
       const gateway = route.gateway
       const plan = planLabels.get(data?.planType)
-      const subtitle = error ? 'Codex 连接异常' : data ? '已通过 Codex 登录' : '正在连接 Codex…'
+      const subtitle = error ? 'ChatGPT 连接异常' : data ? '已通过 Codex 登录' :
+        runtime?.connected ? '本机 Codex 已启动，正在检查 ChatGPT…' : '正在启动本机 Codex…'
       const headerTimeText = ago(at)
       const manualRefreshing = doc.busy
       const manualRefresh = async () => { await refresh(true); await loadDoctor() }
       const displayModels = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
-      const modelsSummary = displayModels.length + ' 个模型 · 动态拉取 · Codex'
+      const modelsSummary = !data && busy ? '正在读取 · Codex' : displayModels.length + ' 个模型 · 动态拉取 · Codex'
       const modelsBusy = busy
       const refreshModelsNow = () => refresh(true)
       const modelsNotice = error ? { kind: 'error', text: error } : null
       const logsSummary = doc.history.length + ' 条记录'
       const system = ps.systemProxy.enabled
       const clashSummary = ps.effective.label + (system == null ? '' : system ? ' · 系统代理已开' : ' · 系统代理已关')
-      const connSummary = runtime?.connected ? '本机 Codex · 已连接' : '本机 Codex · 未连接'
+      const connSummary = runtime?.connected ? '本机 Codex · 进程运行中' : '本机 Codex · 进程未连接'
       const windows = data?.windows || []
       const loadingQuota = !data && !error
       const hasGoodQuota = windows.length > 0

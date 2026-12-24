@@ -7,6 +7,7 @@ test('client registers separate slots, displays the badge only for ChatGPT and c
   let definition, polling, posted
   const components = new Map()
   const window = {
+    AbortController, setTimeout, clearTimeout,
     __ModuleLoader__: { load(plugin) { definition = plugin } },
     setInterval(fn) { polling = fn; return 12 },
     clearInterval(timer) { assert.equal(timer, 12); polling = null },
@@ -48,10 +49,11 @@ test('client registers separate slots, displays the badge only for ChatGPT and c
 })
 
 // Mount the actual slot, including children and hooks, without an Electron window.
-async function mount(t, respond) {
+async function mount(t, respond, timers = {}) {
   let plugin, panel, cursor, tree, subscribed
   const state = [], cleanups = [], effects = [], actions = []
   const window = {
+    AbortController, setTimeout, clearTimeout, ...timers,
     __ModuleLoader__: { load(p) { plugin = p } },
     setInterval: () => 1, clearInterval() {},
   }
@@ -59,7 +61,7 @@ async function mount(t, respond) {
     const body = JSON.parse(request.body)
     const route = url.split('/').at(-1)
     if (route === 'network') actions.push(body)
-    const result = await respond(route, body)
+    const result = await respond(route, body, request.signal)
     return result instanceof Response ? result : Response.json(result)
   }
   vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
@@ -268,4 +270,106 @@ test('a pending or failed status never hides nodes started after the first netwo
     await ui.flush()
     assert.equal(reads, 2)
   }
+})
+
+function panelClock() {
+  const timers = new Map()
+  return {
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn },
+    clearTimeout(fn) { timers.delete(fn) },
+    fire(ms) {
+      const matches = [...timers].filter(([, duration]) => duration === ms)
+      assert.ok(matches.length, 'missing timer at ' + ms)
+      for (const [fn] of matches) { timers.delete(fn); fn() }
+    },
+  }
+}
+
+test('a hung status fetch or incomplete JSON body releases controls and permits a fresh request', async t => {
+  for (const stuck of ['fetch', 'json']) {
+    const clock = panelClock()
+    let first, signal, reads = 0
+    const ui = await mount(t, (route, _, abortSignal) => {
+      if (route === 'network') return { ok: true, mode: 'inherit', runtime: { connected: true } }
+      if (reads++) return { ok: true, planType: 'pro', windows: [{ minutes: 10080, remaining: 64 }] }
+      signal = abortSignal
+      const pending = new Promise(resolve => { first = resolve })
+      if (stuck === 'fetch') return pending
+      const res = Response.json({})
+      res.json = () => pending
+      return res
+    }, clock)
+    assert.ok(!ui.button('诊断并修复').props.disabled)
+    assert.ok(!ui.button('立即诊断').props.disabled)
+    assert.doesNotMatch(ui.text(), /0 个模型|本机 Codex · 已连接/)
+    clock.fire(25000)
+    await ui.flush()
+    assert.ok(signal.aborted)
+    assert.match(ui.text(), /连接检查超时/)
+    await ui.click(ui.button('刷新'))
+    first({ ok: true, planType: 'plus', windows: [] })
+    await ui.flush()
+    assert.match(ui.text(), /Pro周额度64%/)
+    assert.doesNotMatch(ui.text(), /Plus|连接检查超时/)
+    assert.equal(reads, 2)
+  }
+})
+
+test('a slow login exposes the first enabled alternative and a single click supersedes the pending refresh', async t => {
+  const clock = panelClock()
+  let old, active = 'A'
+  const ui = await mount(t, (route, body, signal) => {
+    if (route === 'status') {
+      if (active === 'A') { old = signal; return new Promise(() => {}) }
+      return { ok: true, planType: 'prolite', windows: [{ minutes: 10080, remaining: 76 }] }
+    }
+    if (body.action === 'select') active = body.node
+    return { ok: true, mode: 'clash_isolated', nodePriority: ['A','C','B','D'], runtime: { connected: true },
+      nodes: ['D','B','C','A'].map(name => ({ name, active: name === active, disabled: name === 'C' })) }
+  }, clock)
+  assert.equal(ui.button('切换到 B'), undefined)
+  clock.fire(3000)
+  await ui.flush()
+  await ui.click(ui.button('切换到 B'))
+  assert.ok(old.aborted)
+  assert.deepEqual(ui.actions.filter(a => a.action === 'select'), [{ action: 'select', node: 'B' }])
+  assert.match(ui.text(), /Pro周额度76%/)
+  assert.doesNotMatch(ui.text(), /当前线路响应较慢/)
+})
+
+test('manual repair during startup replaces a stuck status without a late overwrite', async t => {
+  let signal, reply
+  const ui = await mount(t, (route, body, abortSignal) => {
+    if (route === 'status') {
+      signal = abortSignal
+      return new Promise(resolve => { reply = resolve })
+    }
+    if (body.action === 'repair') return {
+      ok: true, mode: 'inherit', status: { ok: true, planType: 'pro', windows: [{ minutes: 10080, remaining: 55 }] },
+      report: { ok: true, summary: '已修复', layers: [] },
+    }
+    return { ok: true, mode: 'inherit' }
+  }, panelClock())
+  await ui.click(ui.button('诊断并修复'))
+  assert.equal(signal.aborted, true)
+  reply({ ok: false, error: 'stale request' })
+  await ui.flush()
+  assert.match(ui.text(), /已修复.*Pro周额度55%/)
+  assert.doesNotMatch(ui.text(), /stale request|刷新中/)
+  assert.ok(!ui.button('刷新').props.disabled)
+})
+
+test('a failed login offers a quick switch only when the server reports a route failure', async t => {
+  let failure = { ok: false, error: '请重新登录。', retryRoute: false }
+  const ui = await mount(t, route => route === 'status' ? failure : {
+    ok: true, mode: 'clash_isolated', nodes: [{ name: 'A', active: true }, { name: 'B' }],
+  })
+  assert.match(ui.text(), /请重新登录/)
+  assert.equal(ui.button('切换到 B'), undefined)
+  failure = { ok: false, error: '连接超时。', retryRoute: true }
+  await ui.click(ui.button('刷新'))
+  assert.ok(ui.button('切换到 B'))
+  failure = { ok: false, error: '429 Too Many Requests', retryRoute: false }
+  await ui.click(ui.button('刷新'))
+  assert.equal(ui.button('切换到 B'), undefined)
 })
