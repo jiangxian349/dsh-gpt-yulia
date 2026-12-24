@@ -1,0 +1,128 @@
+// Local integration check. No mutation of the running desktop profile.
+import assert from 'node:assert/strict'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { hostLibraries } from './dsh-libraries.mjs'
+const plugin = await import(process.env.DSH_GPT_TEST_ENTRY ? pathToFileURL(process.env.DSH_GPT_TEST_ENTRY) : '../index.js')
+
+const offline = process.argv.includes('--offline')
+if (offline) {
+  process.env.DSH_GPT_LOCAL_FILE = fileURLToPath(new URL('../../dsh-gpt-yulia.local.example.json', import.meta.url))
+  const mock = fileURLToPath(new URL('./mock-codex.mjs', import.meta.url))
+  const open = plugin.Runtime.prototype.open
+  // This script runs in its own Node process. Replace the launch function
+  // before the first connection, including when testing an unpacked plugin.
+  plugin.Runtime.prototype.open = function () {
+    this.launch = async () => ({ file: process.execPath, args: [mock], env: { ...process.env, MOCK_MODE: 'normal' } })
+    return open.call(this)
+  }
+}
+const libraries = await hostLibraries()
+const { load, close } = libraries
+const { Context } = await load('cordis')
+const { BasicCompactionEngine } = await load('dsh-compaction-basic')
+const { LlmRuntime, BlockAssembler, createAssistantMessage, createToolResultMessage } = await load('dsh-llm')
+const ctx = new Context()
+const routes = new Map()
+ctx.provide('connection', { fetch: { register(r) {
+  assert.ok(!routes.has(r.path))
+  routes.set(r.path, r)
+  return async () => { routes.delete(r.path) }
+} } })
+// Only the DSH services and the summarizer run here. Supply a synthetic
+// session and never open the user's actual history or register a live route.
+ctx.provide('tokenMeter', {})
+ctx.provide('sessions', {})
+ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
+const host = await ctx.plugin(LlmRuntime)
+const compaction = await ctx.plugin(BasicCompactionEngine, { auto: false })
+const provider = plugin.PROVIDER
+const llm = ctx.get('llm')
+try {
+  for (let i = 0; i < 2; i++) {
+    let installed = await ctx.plugin(plugin)
+    try {
+      const models = await llm.listModels(provider)
+      assert.ok(models.length)
+      const model = models[0].id
+      const selected = await llm.prepareCall({ provider, model })
+      assert.ok(routes.has('/api/dsh-gpt-yulia/status'))
+      const network = routes.get('/api/dsh-gpt-yulia/network')
+      const response = await network.fetch(new Request('http://localhost' + network.path, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'read' }),
+      }))
+      assert.equal((await response.json()).ok, true)
+      assert.equal(selected.config.model, model)
+      console.log('DSH registered', models.length, 'models (load', i + 1, ')')
+      if (i === 0) continue
+      const prompt = offline ? 'tool' : 'Call check_dsh once. Reply with only its exact result.'
+      const messages = [{ role: 'user', content: [{ type: 'text', text: prompt }] }]
+      const tools = [{ name: 'check_dsh', description: 'Return test string', parameters: { type: 'object', properties: {} } }]
+      async function turn(history = messages, definitions = tools, sessionId = 'isolated-dsh-test') {
+        const assembler = new BlockAssembler()
+        const prepared = await llm.prepareCall({ provider, model })
+        for await (const chunk of prepared.stream({
+          ...prepared.config, sessionId, messages: history, tools: definitions, signal: AbortSignal.timeout(90_000),
+        })) assembler.push(chunk)
+        assert.ok(!assembler.finish.failure, JSON.stringify(assembler.finish.failure))
+        return assembler
+      }
+      const first = await turn()
+      assert.equal(first.finish.kind, 'tool-calls')
+      const content = first.blocks()
+      const call = content.find(b => b.type === 'tool-call')
+      assert.equal(call.name, 'check_dsh')
+      messages.push(createAssistantMessage({ source: { provider, model }, content }), createToolResultMessage({
+        callId: call.id, isError: false, content: [{ type: 'text', text: 'DSH_TEST_920' }],
+      }))
+      const last = await turn()
+      assert.equal(last.finish.kind, 'stop')
+      const reply = last.blocks().filter(b => b.type === 'text').map(b => b.text).join('').trim()
+      assert.equal(offline ? JSON.parse(reply)[0].contentItems[0].text : reply, 'DSH_TEST_920')
+      assert.ok(last.usage?.totalTokens > 0)
+      assert.ok(last.replayState?.response?.codexWindow > 0)
+      const agent = {
+        session: { id: 'synthetic-summary', requestHeader: () => ({ config: { provider, model } }), toolHistory: () => undefined },
+      }
+      const input = { messages: [{ role: 'user', content: [{
+        type: 'text', text: 'Keep project identifier STONE_617. We completed testing, deployment is pending.',
+      }] }], tools }
+      const result = await ctx.get('compaction').summarize(input, agent, AbortSignal.timeout(90_000))
+      assert.equal(result.summary.length, 1)
+      assert.match(result.summary[0].text, offline ? /Completed summary with no tools/ : /STONE_617/)
+      assert.equal(result.rawOutput.length, 1)
+      if (offline) {
+        const { ptcCheck } = await import('./dsh-ptc.mjs')
+        const history = [{ role: 'user', content: [{ type: 'text', text: 'tool' }] }]
+        await ptcCheck(ctx, libraries, (definitions, call, text) => {
+          if (call) history.push(createAssistantMessage({ source: { provider, model }, content: [call] }),
+            createToolResultMessage({ callId: call.id, isError: false, content: [{ type: 'text', text }] }))
+          return turn(history, definitions, 'ptc')
+        })
+        const pending = await turn(history.slice(0, 1), tools, 'reload-pending')
+        assert.equal(pending.finish.kind, 'tool-calls')
+        const blocks = pending.blocks()
+        const id = blocks.find(b => b.type === 'tool-call').id
+        await installed.dispose()
+        assert.equal(routes.size, 0)
+        installed = await ctx.plugin(plugin)
+        const resumed = await turn([history[0], createAssistantMessage({ source: { provider, model }, content: blocks }),
+          createToolResultMessage({ callId: id, isError: false, content: [{ type: 'text', text: 'AFTER_RELOAD_73' }] })],
+          tools, 'reload-pending')
+        assert.equal(resumed.finish.kind, 'stop')
+        const replay = JSON.parse(resumed.blocks().find(b => b.type === 'text').text)
+        assert.equal(replay.input[0].text.split('AFTER_RELOAD_73').length, 2)
+        console.log('PASS DSH unload while waiting for a tool and cold replay of its result')
+      }
+    } finally {
+      await installed.dispose()
+      assert.equal(routes.size, 0)
+      assert.equal(await llm.isModelInCatalog(provider, 'any'), false)
+    }
+  }
+  console.log('PASS DSH routes, reload, tool call, assembly, reply, usage and BasicCompactionEngine summary',
+    offline ? '(mock Codex)' : '(live Codex)')
+} finally {
+  await compaction.dispose()
+  await host.dispose()
+  close()
+}

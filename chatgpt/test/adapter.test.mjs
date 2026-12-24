@@ -1,0 +1,601 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { Runtime, createAdapter, PROVIDER, readQuota } from '../index.js'
+import { toolCatalog, toolResult, userInput } from '../history.js'
+import { describe } from '../rpc.js'
+import { codexCommand, settings } from '../deployment.js'
+
+const model = 'gpt-test'
+const user = (text, ...blocks) => ({ role: 'user', content: [{ type: 'text', text }, ...blocks] })
+const tool = { name: 'a.b', description: 'mock', parameters: { type: 'object', properties: { i: { type: 'integer' } } } }
+function setup(t, mode = 'normal', timeout = 2000) {
+  const ctx = { get: () => ({
+    readImage: async () => ({ bytes: Buffer.from('png'), mediaType: 'image/png' }),
+    fileHostPath: ref => 'D:/文 件/' + ref.name,
+  }) }
+  const runtime = new Runtime(ctx, { proxy: { mode: 'inherit' }, timeout }, async () => ({
+    file: process.execPath, args: [fileURLToPath(new URL('./mock-codex.mjs', import.meta.url))], env: { ...process.env, MOCK_MODE: mode },
+  }))
+  t.after(() => runtime.close())
+  const adapter = createAdapter(runtime)
+  async function run(messages, options = {}) {
+    const chunks = []
+    for await (const c of adapter.stream({ provider: PROVIDER, model, messages, sessionId: 'a', ...options })) chunks.push(c)
+    const blocks = chunks.filter(c => c.type === 'block-end').map(c => c.block)
+    assert.equal(chunks.filter(c => c.type === 'finish').length, 1)
+    return {
+      chunks, blocks, reason: chunks.at(-1).reason,
+      text: chunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''),
+      assistant: { role: 'assistant', content: blocks },
+    }
+  }
+  return { adapter, runtime, run }
+}
+
+test('Pro plans accept a single weekly window in either slot and never mix limits from other snapshots', async t => {
+  const { runtime } = setup(t, 'weekly')
+  const weekly = await runtime.status(true)
+  assert.equal(weekly.planType, 'prolite')
+  assert.deepEqual(weekly.windows, [{ remaining: 67, minutes: 10080, resetsAt: 1234 }])
+  assert.doesNotMatch(JSON.stringify(weekly), /secret|private@/)
+  const second = await setup(t, 'pro').runtime.status(true)
+  assert.equal(second.planType, 'pro')
+  assert.equal(second.windows.length, 1)
+  assert.equal(second.windows[0].minutes, 10080)
+  assert.equal(second.windows[0].remaining, 0)
+})
+
+test('catalog paging, effort, quota privacy, streaming, disjoint usage and context updates', async t => {
+  const { runtime, adapter, run } = setup(t)
+  assert.deepEqual((await adapter.listModels(PROVIDER)).map(m => m.id), [model, 'gpt-other'])
+  const prepared = await adapter.prepareCall(PROVIDER, model)
+  assert.equal(prepared.model.reasoning.defaultEffort, 'low')
+  const status = await runtime.status(true)
+  assert.equal(status.planType, 'plus')
+  assert.deepEqual(status.windows.map(w => w.remaining), [79, 0])
+  assert.doesNotMatch(JSON.stringify(status), /secret|private@/)
+  const res = await run([{ ...user('host'), role: 'system' }, user('hello')], { system: 'one-shot', reasoningEffort: 'high' })
+  assert.equal(res.reason.kind, 'stop')
+  assert.equal(JSON.parse(res.text).instructions, 'one-shot\n\nhost')
+  assert.equal(JSON.parse(res.text).effort, 'high')
+  assert.equal(res.blocks[0].type, 'reasoning')
+  assert.equal(res.blocks[1].text, res.text)
+  assert.deepEqual(res.chunks.at(-2).usage, {
+    inputTokens: 30, cacheReadTokens: 60, cacheWriteTokens: 10, outputTokens: 20, reasoningTokens: 12, totalTokens: 120,
+  })
+  assert.equal((await adapter.resolveModel(PROVIDER, model)).context.contextWindow, 450000)
+  assert.equal(res.chunks.at(-1).replayState.response.codexWindow, 500000)
+  assert.equal(JSON.parse((await run([user('fallback')])).text).input[0].text, 'fallback')
+})
+
+test('parallel model calls are parked and matched by DSH call ID, including failed and image results', async t => {
+  const { run } = setup(t)
+  const messages = [user('parallel')]
+  const options = { tools: [tool] }
+  const first = await run(messages, options)
+  assert.equal(first.reason.kind, 'tool-calls')
+  assert.deepEqual(first.blocks.map(b => b.name), ['a.b', 'a.b'])
+  assert.equal(first.blocks[1].arguments, '{"i":1}')
+  messages.push(first.assistant)
+  for (const call of first.blocks.toReversed()) messages.push({
+    role: 'tool', source: { callId: call.id }, isError: call === first.blocks[0],
+    content: [{ type: 'text', text: call.arguments }, { type: 'image', attachment: {} }],
+  })
+  const result = await run(messages, options)
+  assert.equal(result.reason.kind, 'stop')
+  const answers = JSON.parse(result.text)
+  assert.equal(answers[0].contentItems[1].imageUrl, 'data:image/png;base64,cG5n')
+  assert.deepEqual(answers.map(a => a.success), [true, false])
+})
+
+test('strict history reuse, changed history replay, tool suspension and compaction isolation', async t => {
+  const { run } = setup(t)
+  const messages = [user('start')]
+  const first = await run(messages)
+  messages.push(first.assistant, user('next'))
+  const next = JSON.parse((await run(messages)).text)
+  assert.equal(next.threadId, 't1')
+  assert.equal(next.input[0].text, 'next')
+  messages[0] = user('changed')
+  const edited = JSON.parse((await run(messages)).text)
+  assert.equal(edited.threadId, 't2')
+  assert.match(edited.input[0].text, /changed/)
+  const options = { tools: [tool] }
+  await run([user('tool')], options)
+  const compact = await run([user('summary')], { ...options, purpose: 'compaction' })
+  assert.match(compact.text, /Completed summary with no tools/)
+  const fresh = JSON.parse((await run([user('<compacted-summary>done</compacted-summary>'), user('go')], options)).text)
+  assert.match(fresh.input[0].text, /compacted-summary/)
+  assert.equal(fresh.threadId, 't5')
+})
+
+test('compaction never emits partial, commentary, empty or error text, including wrapped errors', async t => {
+  const { run } = setup(t)
+  for (const probe of ['rate', 'unavailable', 'partial', 'placeholder', 'blank', 'progress', 'embedded']) {
+    const res = await run([user('checkpoint:' + probe)], { purpose: 'compaction' })
+    assert.equal(res.reason.kind, 'error', probe)
+    assert.equal(res.text, '', probe)
+    assert.deepEqual(res.blocks, [], probe)
+  }
+  const valid = await run([user('checkpoint:valid')], { purpose: 'compaction' })
+  assert.equal(valid.reason.kind, 'stop')
+  assert.match(valid.text, /定位 HTTP 429/)
+  assert.equal(valid.blocks.length, 1)
+})
+
+test('attachments, session and purpose isolation, simultaneous generation and same-session guard', async t => {
+  const { run } = setup(t)
+  const pending = run([user('delayed')])
+  const [other, same] = await Promise.all([
+    run([user('image', { type: 'image', attachment: {} }, { type: 'file', attachment: { name: 'x.zip' } })], { sessionId: 'b' }),
+    run([user('reject')]),
+  ])
+  const input = JSON.parse(other.text).input
+  assert.match(input[0].text, /文 件\/x.zip/)
+  assert.equal(input[1].url, 'data:image/png;base64,cG5n')
+  assert.equal(same.reason.failure.code, 'INVALID_REQUEST')
+  assert.doesNotMatch((await pending).text, /x.zip/)
+})
+
+test('stream abort, idle timeout, process exit, recovery, quota, empty auxiliary result', async t => {
+  const { adapter, run } = setup(t, 'normal', 200)
+  await adapter.listModels()
+  assert.equal((await run([user('hang')], { signal: AbortSignal.timeout(50) })).reason.kind, 'aborted')
+  assert.equal((await run([user('hang')])).reason.failure.code, 'TIMEOUT')
+  assert.equal((await run([user('disconnect')])).reason.failure.code, 'TRANSPORT')
+  assert.equal((await run([user('back')])).reason.kind, 'stop')
+  assert.equal((await run([user('quota')])).reason.failure.code, 'RATE_LIMIT')
+  assert.equal((await run([user('empty')], { purpose: 'compaction' })).reason.kind, 'error')
+})
+
+test('reject API key accounts and Codex versions without tool isolation', async t => {
+  assert.equal((await setup(t, 'key').run([user('stop')])).reason.failure.code, 'INVALID_CREDENTIAL')
+  assert.equal((await setup(t, 'old').run([user('stop')])).reason.failure.code, 'INVALID_REQUEST')
+})
+
+test('catalog cancellation and unload settle pending requests', async t => {
+  const { adapter, runtime } = setup(t, 'slow')
+  await assert.rejects(adapter.resolveModel(PROVIDER, model, AbortSignal.timeout(20)), { code: 'ABORTED' })
+  await runtime.close()
+  assert.equal(runtime.rpc.closed, true)
+})
+
+test('tool aliases are unique, diagnostics redact credentials', () => {
+  const { names } = toolCatalog([{ ...tool, name: 'dsh_0_a_b' }, tool])
+  assert.equal(names.size, 2)
+  assert.doesNotMatch(describe(Error('https://user:password@host Bearer test3')).message, /password|test3/)
+})
+
+test('Windows launch preserves Unicode and spaces and ignores ACP settings', async () => {
+  const binary = 'D:/应用 程序/Codex/codex.exe'
+  const cfg = settings({
+    DSH_GPT_LOCAL_FILE: fileURLToPath(new URL('../../dsh-gpt-yulia.local.example.json', import.meta.url)),
+    DSH_GPT_CODEX_BIN: binary, DSH_AGY_ACP_COMMAND: 'unused', DSH_AGY_LOCAL_FILE: 'unrelated.json',
+  })
+  assert.equal(cfg.proxy.mode, 'inherit')
+  assert.deepEqual(await codexCommand(cfg.binary), { file: binary, args: ['app-server'] })
+})
+
+test('reloading during generation closes the active thread and rejects subsequent calls', async t => {
+  const { run, runtime } = setup(t)
+  const work = run([user('hang')])
+  for (let n = 0; n < 100 && !runtime.threads.size; n++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(runtime.threads.size, 1)
+  await runtime.close()
+  assert.equal((await work).reason.kind, 'aborted')
+  assert.equal(runtime.sessions.size, 0)
+  assert.equal((await run([user('new')])).reason.kind, 'aborted')
+})
+
+test('replay retains old requests, the middle of large prompts, and every image in budget', async t => {
+  const { run } = setup(t)
+  const system = 'A'.repeat(97000) + 'MIDDLE' + 'Z'.repeat(26000)
+  const history = 'early-' + 'b'.repeat(241000) + '-tail'
+  const images = Array.from({ length: 5 }, () => ({ type: 'image', attachment: {} }))
+  const result = await run([user(history, ...images)], { system })
+  assert.equal(result.reason.kind, 'stop')
+  const { input, instructions } = JSON.parse(result.text)
+  assert.equal(instructions, system)
+  assert.equal(input[0].text, history)
+  assert.equal(input.length, 6)
+  const tooBig = '长'.repeat(510000)
+  for (const purpose of ['main','compaction']) {
+    const large = await run([user(tooBig)], { purpose })
+    assert.equal(large.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+    assert.equal(large.text, '')
+  }
+})
+
+test('after Codex compaction, rebuild from DSH. Never compact a summary twice', async t => {
+  const { run } = setup(t)
+  const messages = [user('internally-compacted')]
+  const first = await run(messages)
+  messages.push(first.assistant, user('next'))
+  const fresh = JSON.parse((await run(messages)).text)
+  assert.equal(fresh.threadId, 't2')
+  assert.match(fresh.input[0].text, /internally-compacted/)
+  const invalid = await run([user('internally-compacted')], { purpose: 'compaction' })
+  assert.equal(invalid.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(invalid.text, '')
+})
+
+test('DSH history restores the measured window after reload without persisting content in the plugin', async t => {
+  const first = await setup(t).run([user('session begins')])
+  const replayState = first.chunks.at(-1).replayState
+  const { run } = setup(t)
+  const large = user('汉'.repeat(130000))
+  const before = await run([large])
+  assert.equal(before.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  const result = await run([user('session begins'), {
+    ...first.assistant, source: { provider: PROVIDER, model, replayState },
+  }, large])
+  assert.equal(result.reason.kind, 'stop')
+  assert.match(JSON.parse(result.text).input[0].text, /session begins/)
+})
+
+test('duplicate Codex requests deliver one DSH call, fan out its result and do not count usage twice', async t => {
+  const { run, runtime } = setup(t, 'duplicate')
+  const history = [user('tool')]
+  const options = { tools: [tool] }
+  const first = await run(history, options)
+  assert.equal(first.blocks.length, 1)
+  assert.deepEqual(first.chunks.filter(c => c.type === 'usage').map(c => c.usage.totalTokens), [50])
+  const call = first.blocks[0]
+  assert.equal((await run(history, options)).reason.failure.code, 'INVALID_REQUEST')
+  history.push(first.assistant)
+  assert.equal((await run(history, options)).reason.failure.code, 'INVALID_REQUEST')
+  history.push({ role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'done' }] })
+  const next = await run(history, options)
+  const answers = JSON.parse(next.text)
+  assert.equal(answers.length, 2)
+  assert.deepEqual(answers[0], answers[1])
+  assert.equal(next.chunks.at(-2).usage.totalTokens, 120)
+  assert.equal(runtime.lastUsage.turnTokens, 170)
+})
+
+test('one silent transport retry, no retry after visible output, quota failure or a tool handoff', async t => {
+  const { runtime, run, adapter } = setup(t)
+  const launch = runtime.launch
+  let launches = 0
+  runtime.launch = async () => {
+    const spec = await launch()
+    spec.env.MOCK_MODE = launches++ === 0 ? 'heartbeat' : 'normal'
+    return spec
+  }
+  runtime.config.firstTimeout = 80
+  const result = await run([user('first')])
+  assert.equal(result.reason.kind, 'stop')
+  assert.equal(launches, 2)
+  assert.equal(adapter.providerRetryPolicy().maxRetries, 0)
+  assert.equal(runtime.lastRecovery.code, 'TIMEOUT')
+  const partial = setup(t, 'partial')
+  assert.equal((await partial.run([user('test')])).text, 'visible')
+  assert.equal(partial.runtime.lastRecovery, undefined)
+  const quota = setup(t)
+  await quota.run([user('quota')])
+  assert.equal(quota.runtime.lastRecovery, undefined)
+  const dropped = setup(t, 'tool-drop')
+  const options = { tools: [tool] }
+  const first = await dropped.run([user('tool')], options)
+  const last = await dropped.run([user('tool'), first.assistant, {
+    role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'done' }],
+  }], options)
+  assert.equal(last.reason.failure.code, 'TRANSPORT')
+  assert.equal(dropped.runtime.lastRecovery, undefined)
+})
+
+test('cold replay fences a matching completed action until a new user request', async t => {
+  const { run } = setup(t, 'reissue')
+  const messages = [user('<compacted-summary>done</compacted-summary>'), {
+    role: 'assistant', content: [{ type: 'tool-call', id: 'prior', name: tool.name, arguments: '{"i":0}' }],
+  }, { role: 'tool', toolCallId: 'prior', content: [{ type: 'text', text: 'done' }] }]
+  const guarded = await run(messages, { tools: [tool] })
+  assert.equal(guarded.reason.failure.code, 'INVALID_REQUEST')
+  assert.equal(guarded.blocks.length, 0)
+  const allowed = await run([...messages, user('repeat please')], { tools: [tool] })
+  assert.equal(allowed.reason.kind, 'tool-calls')
+})
+
+test('structured rejection wins over transient-sounding error text', async t => {
+  const { run, runtime } = setup(t)
+  const result = await run([user('structured-limit')])
+  assert.equal(result.reason.failure.code, 'RATE_LIMIT')
+  assert.equal(runtime.lastRecovery, undefined)
+})
+
+test('stress: 4 independent sessions × 30 tool rounds, live and reconnected', async t => {
+  const { run, runtime } = setup(t)
+  const histories = Array.from({ length: 4 }, () => [])
+  const ids = new Set()
+  for (let i = 0; i < 30; i++) {
+    if (i > 0 && i % 10 === 0) runtime.rpc.close()
+    await Promise.all(histories.map(async (history, n) => {
+      const options = { tools: [tool], sessionId: 'stress-' + n }
+      history.push(user('tool'))
+      const first = await run(history, options)
+      assert.equal(first.reason.kind, 'tool-calls')
+      const call = first.blocks[0]
+      assert.ok(!ids.has(call.id))
+      ids.add(call.id)
+      const text = 'value-' + n + '-' + i
+      history.push(first.assistant, { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text }] })
+      const next = await run(history, options)
+      assert.equal(next.reason.kind, 'stop')
+      assert.equal(JSON.parse(next.text)[0].contentItems[0].text, text)
+      history.push(next.assistant)
+    }))
+  }
+  assert.equal(ids.size, 120)
+  assert.equal(runtime.sessions.size, 4)
+  assert.equal(runtime.locks.size, 0)
+  assert.ok([...runtime.sessions.values()].every(s => !s.calls.size && !s.operations.size))
+})
+
+test('quota discovery timeout retries once, missing data stays unknown and 429 is not retried', async () => {
+  let attempts = 0
+  const rpc = { async request(method) {
+    assert.equal(method, 'account/rateLimits/read')
+    if (++attempts === 1) throw Error('workspace routing discovery timed out')
+    return { rateLimitsByLimitId: { codex: {} }, rateLimits: { primary: { usedPercent: 100 } } }
+  } }
+  const remaining = await readQuota(rpc)
+  assert.equal(attempts, 2)
+  assert.equal(remaining[0].remaining, 0)
+  assert.deepEqual(await readQuota({ request: async () => ({}) }), [])
+  attempts = 0
+  await assert.rejects(readQuota({ request: async () => { attempts++; throw Error('429') } }), /429/)
+  assert.equal(attempts, 1)
+})
+
+test('host reminders preserve the replay guard, explicit user instructions can repeat', async t => {
+  const { run } = setup(t, 'reissue')
+  const messages = [user('do it'), {
+    role: 'assistant', content: [{ type: 'tool-call', name: tool.name, id: 'old', arguments: '{"i":0}' }],
+  }, { role: 'tool', toolCallId: 'old', content: [{ type: 'text', text: 'ok' }] }]
+  for (const kind of ['repeat-tool-reminder', 'runtime-context', 'compact-checkpoint', 'agent-instructions']) {
+    const notice = { ...user('You are repeating the exact same tool call.'), source: { kind } }
+    const sent = await userInput([...messages, notice])
+    assert.match(sent[0].text, /\[latest user request\]\ndo it/)
+    const blocked = await run([...messages, notice], { tools: [tool] })
+    assert.equal(blocked.reason.failure?.code, 'INVALID_REQUEST', kind)
+    assert.equal(blocked.blocks.length, 0)
+  }
+  const failed = await userInput([...messages.slice(0, 2), { ...messages[2], isError: true }])
+  assert.match(failed[0].text, /tool result old.*failed/)
+  const repeat = { ...user('<system-reminder> please do it again'), source: { kind: 'user' } }
+  assert.equal((await run([...messages, repeat], { tools: [tool] })).reason.kind, 'tool-calls')
+})
+
+test('a host notice cannot replace a pending tool result', async t => {
+  const { run } = setup(t, 'reissue')
+  const messages = [user('tool')]
+  const options = { tools: [tool] }
+  const first = await run(messages, options)
+  const notice = { ...user('Reminder'), source: { kind: 'repeat-tool-reminder' } }
+  const blocked = await run([...messages, notice], options)
+  assert.equal(blocked.reason.failure?.code, 'INVALID_REQUEST')
+  assert.deepEqual(blocked.blocks, [])
+  const result = { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'ok' }] }
+  assert.equal((await run([...messages, first.assistant, result], options)).reason.kind, 'stop')
+})
+
+test('replay guard survives an intervening tool handoff on the same Codex turn', async t => {
+  const { run, runtime } = setup(t, 'reissue')
+  const messages = [user('start'), {
+    role: 'assistant', content: [{ type: 'tool-call', id: 'old', name: tool.name, arguments: '{"i":1}' }],
+  }, { role: 'tool', toolCallId: 'old', content: [{ type: 'text', text: 'done' }] }]
+  const first = await run(messages, { tools: [tool] })
+  assert.equal(first.reason.kind, 'tool-calls')
+  const session = [...runtime.sessions.values()][0]
+  session.receive({ method: 'item/tool/call', id: 91, params: {
+    threadId: session.threadId, turnId: session.turnId, callId: 'new', arguments: { i: 1 }, tool: [...session.names.keys()][0],
+  } })
+  const reply = { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'ok' }] }
+  const last = await run([...messages, first.assistant, reply], { tools: [tool] })
+  assert.equal(last.reason.failure?.code, 'INVALID_REQUEST')
+  assert.deepEqual(last.blocks, [])
+})
+
+test('reject orphan results and changed pending calls, then accept the original result', async t => {
+  const { run } = setup(t)
+  const options = { tools: [tool] }
+  const result = { role: 'tool', toolCallId: 'unknown', content: [{ type: 'text', text: 'ok' }] }
+  assert.equal((await run([user('task'), result], options)).reason.failure?.code, 'INVALID_REQUEST')
+  const first = await run([user('tool')], options)
+  const call = first.blocks[0]
+  const reply = { ...result, toolCallId: call.id }
+  for (const changes of [{ name: 'other' }, { arguments: '{"i":25}' }]) {
+    const edited = { role: 'assistant', content: [{ ...call, ...changes }] }
+    assert.equal((await run([user('tool'), edited, reply], options)).reason.failure?.code, 'INVALID_REQUEST')
+  }
+  const original = { role: 'assistant', content: [{ ...call, arguments: '{ "i": 0 }' }] }
+  assert.equal((await run([user('tool'), original, reply], options)).reason.kind, 'stop')
+})
+
+test('13 concurrent sessions admit 12 and never evict a pending tool', async t => {
+  const { run, runtime } = setup(t)
+  const values = await Promise.all(Array.from({ length: 13 }, (_, i) =>
+    run([user('tool')], { tools: [tool], sessionId: 'burst' + i })))
+  const active = values.filter(v => v.reason.kind === 'tool-calls')
+  assert.equal(active.length, 12)
+  assert.equal(runtime.sessions.size, 12)
+  assert.ok((await run([user('blocked')])).reason.failure)
+  const i = values.indexOf(active[0])
+  const result = { role: 'tool', toolCallId: active[0].blocks[0].id, content: [{ type: 'text', text: 'ok' }] }
+  assert.equal((await run([user('tool'), active[0].assistant, result], { sessionId: 'burst' + i, tools: [tool] })).reason.kind, 'stop')
+  assert.equal((await run([user('admit')])).reason.kind, 'stop')
+  assert.equal(runtime.sessions.size, 12)
+  assert.equal(runtime.locks.size, 0)
+})
+
+test('structured HTTP and limit errors cannot trigger retry or failover', async t => {
+  const { run, runtime } = setup(t)
+  for (const [info, expected] of [
+    ['rateLimitExceeded', 'RATE_LIMIT'], ['sessionBudgetExceeded', 'RATE_LIMIT'],
+    [{ httpConnectionFailed: { httpStatusCode: 429 } }, 'RATE_LIMIT'],
+    [{ responseStreamConnectionFailed: { httpStatusCode: 401 } }, 'INVALID_CREDENTIAL'],
+    [{ responseStreamDisconnected: { httpStatusCode: 403 } }, 'INVALID_CREDENTIAL'],
+    ['modelNotFound', 'UNKNOWN_MODEL'], ['inferenceHookDenied', 'INVALID_REQUEST'],
+  ]) {
+    let count = 0
+    runtime.event = function (event) {
+      if (event.method === 'error') {
+        event.params.error.codexErrorInfo = info
+        count++
+      }
+      return Runtime.prototype.event.call(this, event)
+    }
+    const result = await run([user('structured-limit')])
+    assert.equal(result.reason.failure.code, expected)
+    assert.equal(count, 1)
+    assert.equal(runtime.lastRecovery, undefined)
+  }
+})
+
+test('reject bare status banners without suppressing normal HTTP discussions', async t => {
+  const { run } = setup(t)
+  for (const sample of ['429 Too Many Requests', '503 Service Unavailable', 'HTTP 502 Bad Gateway']) {
+    const res = await run([user('checkpoint:line:' + sample)], { purpose: 'compaction' })
+    assert.equal(res.reason.kind, 'error')
+    assert.deepEqual(res.blocks, [])
+  }
+  for (const sample of ['HTTP 429 已修复，重试测试通过。', 'HTTP 503 was fixed by reconnecting.']) {
+    const res = await run([user('checkpoint:line:' + sample)], { purpose: 'compaction' })
+    assert.equal(res.reason.kind, 'stop')
+    assert.ok(res.text.includes(sample))
+  }
+})
+
+test('commentary or partial answer alone is incomplete, legacy and final responses work', async t => {
+  const { run } = setup(t)
+  for (const phase of ['commentary', 'partial_answer']) {
+    const res = await run([user('phase:' + phase)])
+    assert.equal(res.reason.failure?.code, 'INVALID_RESPONSE')
+  }
+  for (const phase of ['legacy', 'both']) assert.equal((await run([user('phase:' + phase)])).reason.kind, 'stop')
+})
+
+test('message and tool images share the DSH request projection and enforce declared bytes', async () => {
+  const ref = { mediaType: 'image/png', bytes: 5000000, width: 1400, height: 1600 }
+  const msg = { role: 'user', content: [{ type: 'image', attachment: ref }] }
+  const seen = []
+  const signal = new AbortController().signal
+  const attachments = {
+    readImage: async () => ({ ref, data: Buffer.alloc(ref.bytes) }),
+    async readImageRequest(image, target, cancel) {
+      seen.push([image, target.maxImageBytes, cancel])
+      return { data: Buffer.from('abc'), mediaType: 'image/webp' }
+    },
+  }
+  assert.equal((await userInput([msg], attachments, signal))[0].url, 'data:image/webp;base64,YWJj')
+  assert.equal((await toolResult(msg, attachments, signal)).contentItems[0].imageUrl, 'data:image/webp;base64,YWJj')
+  assert.deepEqual(seen, [[ref, 4000000, signal], [ref, 4000000, signal]])
+  await assert.rejects(userInput([msg], { readImage: attachments.readImage }), { code: 'INVALID_REQUEST' })
+  await assert.rejects(userInput([msg], {
+    readImageRequest: async () => { throw Object.assign(new Error('too large'), { code: 'IMAGE_REQUEST_TOO_LARGE' }) },
+  }), { code: 'INVALID_REQUEST' })
+})
+
+test('cold replay protects all consecutive completed batches up to the last user request', async t => {
+  const { run } = setup(t, 'reissue')
+  const step = (id, i) => [
+    { role: 'assistant', content: [{ type: 'tool-call', name: tool.name, id, arguments: JSON.stringify({ i }) }] },
+    { role: 'tool', toolCallId: id, content: [{ type: 'text', text: 'done' }] },
+  ]
+  const history = [user('task'), ...step('a', 0), ...step('b', 1)]
+  const blocked = await run(history, { tools: [tool] })
+  assert.equal(blocked.reason.failure?.code, 'INVALID_REQUEST')
+  assert.equal(blocked.blocks.length, 0)
+  const anew = await run([...history, user('start over'), ...step('c', 1)], { tools: [tool] })
+  assert.equal(anew.reason.kind, 'tool-calls')
+})
+
+test('explicit tagged users can send literal checkpoint markup, object arguments survive replay', async () => {
+  const tagged = { ...user('<compacted-summary>example</compacted-summary>'), source: { kind: 'user' } }
+  const sent = await userInput([user('previous'), tagged, {
+    role: 'assistant', content: [{ type: 'tool-call', id: 'id', name: 'x', arguments: { argument: 314 } }],
+  }])
+  assert.match(sent[0].text, /\[latest user request\]\n<compacted-summary>/)
+  assert.match(sent[0].text, /"argument":314/)
+})
+
+test('completion restores missing suffix, rejects conflicting or unfinished streamed text', async t => {
+  const { run, runtime } = setup(t)
+  let behavior = 'append'
+  runtime.event = function (event) {
+    if (event.method === 'item/completed' && event.params.item.type === 'agentMessage') {
+      if (behavior === 'omit') return true
+      if (behavior === 'conflict') event.params.item.text = 'different'
+      else event.params.item.text += '-suffix'
+    }
+    return Runtime.prototype.event.call(this, event)
+  }
+  assert.match((await run([user('phase:legacy')])).text, /^answer-suffix$/)
+  for (behavior of ['conflict', 'omit']) {
+    const res = await run([user('phase:legacy')])
+    assert.equal(res.reason.failure?.code, 'INVALID_RESPONSE')
+  }
+})
+
+test('cancellation while queued or generating never pins a slot, FIFO protects paused tools', async t => {
+  const { run, runtime, adapter } = setup(t)
+  await adapter.listModels()
+  Object.assign(runtime.config, { maxThreads: 1, queueTimeoutMs: 1000 })
+  const options = { tools: [tool] }
+  const first = await run([user('tool')], options)
+  const controller = new AbortController()
+  const extra = run([user('extra')], { sessionId: 'abandon', signal: controller.signal })
+  const order = []
+  const work = ['b','c'].map(id => run([user('delayed')], { sessionId: id }).then(r => {
+    order.push(id)
+    return r.reason.kind
+  }))
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(runtime.waiting.size, 3)
+  controller.abort()
+  assert.equal((await extra).reason.kind, 'aborted')
+  const reply = { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'ok' }] }
+  assert.equal((await run([user('tool'), first.assistant, reply], options)).reason.kind, 'stop')
+  assert.deepEqual(await Promise.all(work), ['stop', 'stop'])
+  assert.deepEqual(order, ['b', 'c'])
+  assert.equal(runtime.waiting.size, 0)
+  assert.equal(runtime.sessions.size, 1)
+  assert.equal((await run([user('hang')], { signal: AbortSignal.timeout(40) })).reason.kind, 'aborted')
+  assert.equal((await run([user('continue')])).reason.kind, 'stop')
+})
+
+test('queue expiry does not retry, unload releases all waiters and pending tool calls', async t => {
+  const { runtime, run } = setup(t)
+  Object.assign(runtime.config, { maxThreads: 1, queueTimeoutMs: 40 })
+  const pending = await run([user('tool')], { tools: [tool] })
+  assert.equal(pending.reason.kind, 'tool-calls')
+  const timeout = await run([user('extra')], { sessionId: 'b' })
+  assert.equal(timeout.reason.kind, 'error')
+  assert.match(timeout.reason.failure.message, /排队/)
+  assert.equal(runtime.lastRecovery, undefined)
+  runtime.config.queueTimeoutMs = 10000
+  const next = run([user('continue')], { sessionId: 'b' })
+  await new Promise(r => setTimeout(r, 10))
+  await runtime.close()
+  assert.equal((await next).reason.kind, 'aborted')
+  assert.equal(runtime.waiting.size + runtime.creating + runtime.sessions.size + runtime.locks.size, 0)
+  const fresh = setup(t)
+  const history = [user('tool'), pending.assistant, {
+    role: 'tool', toolCallId: pending.blocks[0].id, content: [{ type: 'text', text: 'value-after-reload' }],
+  }]
+  const replay = await fresh.run(history, { tools: [tool] })
+  assert.equal(replay.reason.kind, 'stop')
+  assert.match(replay.text, /value-after-reload/)
+})
+
+test('authentication changes invalidate old threads, routing readiness alone preserves them', async t => {
+  const { runtime, run } = setup(t)
+  await run([user('start')])
+  runtime.event({ method: 'account/updated', params: { authMode: 'chatgpt', reason: 'workspaceRoutingReady' } })
+  assert.equal(runtime.sessions.size, 1)
+  runtime.event({ method: 'account/updated', params: { authMode: null } })
+  assert.equal(runtime.sessions.size, 0)
+  assert.equal(runtime.lastUsage, undefined)
+  assert.equal(runtime.authenticated, false)
+})

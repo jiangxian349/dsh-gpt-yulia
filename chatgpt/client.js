@@ -1,0 +1,1459 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-gpt-yulia',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const listeners = new Set()
+    let snapshot = { busy: false, data: null, error: '', at: 0 }
+    let task
+    let timer
+
+    function publish(patch) {
+      snapshot = { ...snapshot, ...patch }
+      for (const listener of listeners) listener()
+    }
+
+    async function post(route, body) {
+      // HMR briefly removes both Fetch routes. Only repeat read-only queries.
+      const readOnly = route === 'status' || body.action === 'read'
+      for (let i = 0; ; i++) {
+        const res = await fetch('/api/dsh-gpt-yulia/' + route, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        })
+        if (res.status === 404) {
+          if (readOnly && i < 2) {
+            await new Promise(resolve => setTimeout(resolve, 450 * (i + 1)))
+            continue
+          }
+          throw new Error('DSH 尚未加载 ChatGPT 插件接口。请等待热重载完成，再点右上角「刷新」。')
+        }
+        if (res.status === 403) throw new Error('仅 DSH 本机所有者可以访问 ChatGPT 插件设置。')
+        const data = await res.json().catch(() => null)
+        if (!res.ok || !data?.ok) throw new Error(data?.error || 'DSH 插件接口响应异常（HTTP ' + res.status + '）。')
+        return data
+      }
+    }
+
+    function refresh(force = false, newRoute = false) {
+      if (task && !newRoute) return task
+      publish({ busy: true })
+      const request = (async () => {
+        try {
+          const data = await post('status', { force })
+          if (task === request) publish({ data, error: '', at: Date.now() })
+        } catch (error) {
+          if (task === request) publish({ data: null, error: error.message || '连接失败' })
+        } finally {
+          if (task === request) {
+            task = null
+            publish({ busy: false })
+          }
+        }
+      })()
+      task = request
+      return request
+    }
+
+    function subscribe(listener) {
+      listeners.add(listener)
+      if (listeners.size === 1) {
+        if (Date.now() - snapshot.at > 60_000) void refresh()
+        timer = window.setInterval(() => refresh(), 300_000)
+      }
+      return () => {
+        listeners.delete(listener)
+        if (!listeners.size) window.clearInterval(timer)
+      }
+    }
+
+    function useStatus() {
+      return React.useSyncExternalStore(subscribe, () => snapshot, () => snapshot)
+    }
+
+    const planLabels = new Map([
+      ['pro', 'Pro'], ['prolite', 'Pro'], ['plus', 'Plus'], ['go', 'Go'], ['free', 'Free'],
+      ['team', 'Team'], ['business', 'Business'], ['enterprise', 'Enterprise'], ['edu', 'Edu'],
+    ])
+
+    function period(minutes) {
+      if (!minutes) return '额度'
+      if (minutes === 10080) return '周额度'
+      if (minutes % 1440 === 0) return minutes / 1440 + ' 天'
+      if (minutes % 60 === 0) return minutes / 60 + ' 小时'
+      return minutes + ' 分钟'
+    }
+
+    function resetDate(bucket) {
+      if (!Number.isFinite(bucket.resetsAt) || bucket.resetsAt <= 0) return null
+      const date = new Date(bucket.resetsAt * 1000)
+      return Number.isFinite(date.getTime()) ? date : null
+    }
+
+    function Summary() {
+      const { busy, data, error } = useStatus()
+      const buckets = data?.windows || []
+      const plan = planLabels.get(data?.planType)
+      const title = buckets.map(w => {
+        const reset = resetDate(w)
+        return period(w.minutes) + '剩余 ' + w.remaining + '%' + (reset ? ' · ' + reset.toLocaleString() + ' 重置' : '')
+      }).join('\n')
+      const label = buckets.length ? [plan, ...buckets.map(w => period(w.minutes) + ' ' + w.remaining + '%')].filter(Boolean).join(' · ') : ''
+      return h('button', {
+        type: 'button', disabled: busy, 'aria-label': '刷新 ChatGPT 剩余额度',
+        title: (plan ? 'ChatGPT ' + plan + '\n' : '') + (error || title || data?.warning || 'ChatGPT 额度暂不可用') + '\n单击刷新',
+        className: 'dsh-gpt-badge', 'data-busy': String(busy),
+        onMouseDown: e => e.preventDefault(),
+        onClick: e => { e.stopPropagation(); void refresh(true) },
+      }, busy ? '刷新中…' : error ? 'ChatGPT 连接异常' : (label || '暂无额度信息'), h(RefreshIcon, { spinning: busy }))
+    }
+
+    function Badge({ directory }) {
+      const model = React.useSyncExternalStore(
+        listener => directory.subscribe(listener),
+        () => directory.getSnapshot(), () => directory.getSnapshot(),
+      )
+      return model?.current?.provider === 'chatgpt-yulia' ? h(Summary) : null
+    }
+
+    // Shared settings UI adapted from dsh-acp-yulia 5.10.2 (MIT, see LICENSE).
+    /* ---------------- semantic theme tokens ---------------- */
+    const COLOR_OK = 'var(--dsh-color-success, var(--dsh-success, #3fb950))'
+    const COLOR_WARN = 'var(--dsh-color-warning, var(--dsh-warning, #d29922))'
+    const COLOR_ERR = 'var(--dsh-color-danger, var(--dsh-error, #f85149))'
+    const COLOR_INFO = 'var(--dsh-color-info, var(--dsh-accent, #58a6ff))'
+    const COLOR_MUTED = 'var(--dsh-text-muted, #8b8b8b)'
+    const MINUTE_TICK_MS = 60_000
+
+    /* Shared module-level minute ticker for countdown & relative time labels */
+    let minuteTimer = null
+    const minuteListeners = new Set()
+    function subscribeMinuteTick(listener) {
+      minuteListeners.add(listener)
+      if (minuteListeners.size === 1 && !minuteTimer) {
+        minuteTimer = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          for (const fn of [...minuteListeners]) {
+            try { fn() } catch {}
+          }
+        }, MINUTE_TICK_MS)
+      }
+      return () => {
+        minuteListeners.delete(listener)
+        if (minuteListeners.size === 0 && minuteTimer) {
+          window.clearInterval(minuteTimer)
+          minuteTimer = null
+        }
+      }
+    }
+
+    function useMinuteTick() {
+      const [, tick] = React.useReducer((x) => x + 1, 0)
+      React.useEffect(() => subscribeMinuteTick(tick), [])
+    }
+
+    function percent(value) {
+      return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%` : '—'
+    }
+
+    function formatWindowLabel(bucket) {
+      const kind = String(bucket?.window ?? '').trim().toLowerCase()
+      const raw = String(bucket?.label ?? bucket?.name ?? '').trim()
+      if (kind === '5h' || /five\s*hour|5\s*h/i.test(raw)) return '五小时额度'
+      if (kind === 'weekly' || /week/i.test(raw)) return '周额度'
+      if (raw && !/[a-zA-Z]{3,}/.test(raw)) return raw
+      return '订阅额度'
+    }
+
+    function remainingText(iso) {
+      if (!iso) return '重置时间未知'
+      const diff = Date.parse(iso) - Date.now()
+      if (!Number.isFinite(diff)) return iso
+      if (diff < 60_000) return '即将重置'
+      const minutes = Math.round(diff / 60_000)
+      if (minutes < 1) return '即将重置'
+      const hours = Math.floor(minutes / 60)
+      const days = Math.floor(hours / 24)
+      if (days >= 1) {
+        const remHours = hours % 24
+        return remHours > 0 ? `${days} 天 ${remHours} 小时后重置` : `${days} 天后重置`
+      }
+      if (hours >= 1) {
+        const remMins = minutes % 60
+        return remMins > 0 ? `${hours} 小时 ${remMins} 分后重置` : `${hours} 小时后重置`
+      }
+      return `${minutes} 分后重置`
+    }
+
+    function ago(stamp) {
+      if (!stamp) return '尚未更新'
+      const seconds = Math.max(0, Math.round((Date.now() - stamp) / 1000))
+      if (seconds < 60) return '刚刚更新'
+      if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前更新`
+      return `${Math.floor(seconds / 3600)} 小时前更新`
+    }
+
+    function shortTime(iso) {
+      if (!iso) return ''
+      try {
+        const d = new Date(iso)
+        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      } catch {
+        return ''
+      }
+    }
+
+    function accent(value) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return COLOR_MUTED
+      if (value > 0.5) return COLOR_OK
+      if (value > 0.2) return COLOR_WARN
+      return COLOR_ERR
+    }
+
+    function statusColor(status) {
+      if (status === 'ok') return COLOR_OK
+      if (status === 'warn') return COLOR_WARN
+      if (status === 'error') return COLOR_ERR
+      return COLOR_MUTED
+    }
+
+    function delayColor(ms, ok) {
+      if (ok === false) return COLOR_ERR
+      if (typeof ms !== 'number' || ms <= 0) return 'rgba(128,128,128,0.65)'
+      if (ms < 220) return COLOR_OK
+      if (ms < 600) return COLOR_WARN
+      return COLOR_ERR
+    }
+
+    function mergeOrderedNodes(rawNodes, savedPriority) {
+      const names = (rawNodes ?? []).map((n) => n.name)
+      const available = new Set(names)
+      const result = []
+      const seen = new Set()
+      for (const name of savedPriority ?? []) {
+        if (!available.has(name) || seen.has(name)) continue
+        seen.add(name)
+        result.push(name)
+      }
+      for (const name of names) {
+        if (seen.has(name)) continue
+        seen.add(name)
+        result.push(name)
+      }
+      return result
+    }
+
+    /* ---------------- UI primitives ---------------- */
+    const card = {
+      borderRadius: '10px',
+      border: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.22))',
+      background: 'var(--dsh-surface-subtle, rgba(128,128,128,0.06))',
+      padding: '12px 14px',
+    }
+
+    const btnStyle = (disabled = false) => ({
+      fontSize: '12px',
+      padding: '4px 10px',
+      borderRadius: '7px',
+      border: '1px solid var(--dsh-border-default, rgba(128,128,128,0.3))',
+      background: 'transparent',
+      color: 'inherit',
+      cursor: disabled ? 'default' : 'pointer',
+      opacity: disabled ? 0.45 : 0.92,
+      whiteSpace: 'nowrap',
+    })
+
+    const miniBtnStyle = (disabled = false) => ({
+      fontSize: '11px',
+      padding: '2px 7px',
+      borderRadius: '5px',
+      border: '1px solid var(--dsh-border-default, rgba(128,128,128,0.26))',
+      background: 'transparent',
+      color: 'inherit',
+      cursor: disabled ? 'default' : 'pointer',
+      opacity: disabled ? 0.34 : 0.88,
+      lineHeight: 1.4,
+      whiteSpace: 'nowrap',
+    })
+
+    function NoticeBox({ notice, action, style }) {
+      if (!notice) return null
+      const obj = typeof notice === 'string' ? { kind: 'info', text: notice } : notice
+      if (!obj?.text) return null
+      const palette = {
+        ok: { border: 'rgba(63,185,80,0.45)', bg: 'rgba(63,185,80,0.09)', color: COLOR_OK },
+        warn: { border: 'rgba(210,153,34,0.45)', bg: 'rgba(210,153,34,0.09)', color: COLOR_WARN },
+        error: { border: 'rgba(248,81,73,0.45)', bg: 'rgba(248,81,73,0.09)', color: COLOR_ERR },
+        info: { border: 'rgba(88,166,255,0.38)', bg: 'rgba(88,166,255,0.08)', color: 'inherit' },
+      }[obj.kind] ?? { border: 'rgba(128,128,128,0.3)', bg: 'rgba(128,128,128,0.07)', color: 'inherit' }
+      return h('div', {
+        'data-notice-kind': obj.kind || 'info',
+        style: {
+          fontSize: '11px',
+          padding: '6px 9px',
+          borderRadius: '6px',
+          border: `1px solid ${palette.border}`,
+          background: palette.bg,
+          color: palette.color,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+          flexWrap: 'wrap',
+          lineHeight: 1.45,
+          ...(style || {}),
+        },
+      },
+        h('span', { style: { minWidth: 0, flex: '1 1 auto', overflowWrap: 'anywhere' } }, obj.text),
+        action ?? null)
+    }
+
+    function SaveStatusBadge({ saveState, saveError }) {
+      if (saveState === 'idle') return null
+      return h('span', { 'data-save-state': saveState, style: { fontSize: '11px', whiteSpace: 'nowrap' } },
+        saveState === 'saving' && h('span', { style: { opacity: 0.65 } }, '保存中…'),
+        saveState === 'saved' && h('span', { style: { color: COLOR_OK } }, '已保存'),
+        saveState === 'error' && h('span', { style: { color: COLOR_ERR }, title: saveError || undefined }, saveError || '保存失败'))
+    }
+
+    function StatusDot({ color, size = 8 }) {
+      return h('span', {
+        style: {
+          display: 'inline-block',
+          width: `${size}px`,
+          height: `${size}px`,
+          borderRadius: '999px',
+          background: color,
+          flexShrink: 0,
+        },
+      })
+    }
+
+    function Meter({ fraction }) {
+      const width = typeof fraction === 'number' && Number.isFinite(fraction) ? `${Math.max(0, Math.min(100, fraction * 100))}%` : '0%'
+      return h('div', {
+        style: {
+          height: '6px', borderRadius: '999px',
+          background: 'rgba(128,128,128,0.18)', overflow: 'hidden',
+        },
+      }, h('div', {
+        style: {
+          width, height: '100%', borderRadius: '999px',
+          background: accent(fraction), transition: 'width 240ms ease',
+        },
+      }))
+    }
+
+    function WindowCard({ title, bucket }) {
+      if (!bucket) return null
+      return h('div', { style: card },
+        h('div', { style: { fontSize: '12px', opacity: 0.68, marginBottom: '4px' } }, title),
+        h('div', {
+          style: {
+            fontSize: '26px', fontWeight: 600, letterSpacing: '-0.02em',
+            fontVariantNumeric: 'tabular-nums', marginBottom: '8px',
+            color: accent(bucket.remaining),
+          },
+        }, percent(bucket.remaining)),
+        h(Meter, { fraction: bucket.remaining }),
+        h('div', { style: { fontSize: '11px', opacity: 0.6, marginTop: '7px' } }, remainingText(bucket.resetTime)),
+      )
+    }
+
+    function Line({ label, children, mono }) {
+      return h('div', {
+        style: {
+          display: 'grid', gridTemplateColumns: '88px 1fr', gap: '12px',
+          padding: '4px 0', alignItems: 'baseline', fontSize: '12px',
+        },
+      },
+        h('span', { style: { opacity: 0.6, flexShrink: 0 } }, label),
+        h('span', {
+          style: {
+            minWidth: 0,
+            overflowWrap: 'anywhere',
+            ...(mono ? { fontVariantNumeric: 'tabular-nums' } : {}),
+          },
+        }, children))
+    }
+
+    function SectionTitle({ children, action, marginTop = '16px' }) {
+      return h('div', {
+        style: {
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          gap: '10px', flexWrap: 'wrap', margin: `${marginTop} 0 8px`,
+        },
+      },
+        h('h3', { style: { margin: 0, fontSize: '13px', fontWeight: 600, letterSpacing: '0.02em', opacity: 0.88 } }, children),
+        action ?? null)
+    }
+
+    function CollapsibleSection({ id, title, summary, summaryColor, action, defaultOpen = false, controlledOpen, onToggle, children }) {
+      const [localOpen, setLocalOpen] = React.useState(defaultOpen)
+      const open = typeof controlledOpen === 'boolean' ? controlledOpen : localOpen
+      const toggle = () => {
+        if (typeof onToggle === 'function') onToggle(!open)
+        else setLocalOpen((prev) => !prev)
+      }
+
+      return h('div', {
+        'data-collapsible': id,
+        'data-open': open ? 'true' : 'false',
+        style: {
+          borderRadius: '10px',
+          border: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.22))',
+          background: 'var(--dsh-surface-subtle, rgba(128,128,128,0.05))',
+          overflow: 'hidden',
+        },
+      },
+        h('div', {
+          style: {
+            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+            gap: '8px', padding: '4px 10px 4px 4px',
+          },
+        },
+          h('button', {
+            type: 'button',
+            className: 'dsh-gpt-collapse-btn',
+            'aria-expanded': open ? 'true' : 'false',
+            onClick: toggle,
+            style: {
+              flex: 1, minWidth: 0,
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              gap: '10px', padding: '7px 8px', border: 'none', borderRadius: '7px',
+              background: 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left',
+            },
+          },
+            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '13px', fontWeight: 600, flexShrink: 0 } },
+              h('span', { style: { fontSize: '11px', opacity: 0.65, width: '10px', display: 'inline-block' } }, open ? '▾' : '▸'),
+              h('span', null, title)),
+            summary && h('span', {
+              title: typeof summary === 'string' ? summary : undefined,
+              style: {
+                fontSize: '11px', opacity: summaryColor ? 0.95 : 0.62,
+                color: summaryColor || 'inherit',
+                minWidth: 0,
+                overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+              },
+            }, summary)),
+          action && h('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 },
+            onClick: (e) => { e.stopPropagation() },
+          }, action)),
+        open && h('div', {
+          style: {
+            borderTop: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.14))',
+            padding: '12px 14px',
+          },
+        }, children))
+    }
+
+    function TopDiagnosisSection({ doc, doctorLoadError, onReloadDoctor }) {
+      const report = doc.report
+      const layers = (report?.layers || []).map(layer => [layer.label, layer])
+      const statusTone = doc.latestIssue ? COLOR_ERR : report ? (report.ok ? COLOR_OK : COLOR_WARN) : doc.tone
+      const summaryText = doc.latestIssue || report?.summary || doc.summary
+      return h('div', { 'data-section': 'diagnosis' },
+        h(SectionTitle, {
+          marginTop: '14px',
+          action: h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+            h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              disabled: doc.busy,
+              onClick: () => doc.handleRunDoctor('check'),
+              style: btnStyle(doc.busy),
+            }, doc.runningAction === 'check' ? '诊断中…' : '立即诊断'),
+            h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              disabled: doc.busy,
+              onClick: () => doc.handleRunDoctor('repair'),
+              style: btnStyle(doc.busy),
+            }, doc.runningAction === 'repair' ? '修复中…' : '诊断并修复')),
+        }, '诊断与修复'),
+
+        h('div', { style: { ...card, display: 'grid', gap: '8px' } },
+          h('div', {
+            style: {
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              gap: '10px', flexWrap: 'wrap',
+            },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 } },
+              h(StatusDot, { color: statusTone, size: 8 }),
+              h('span', { style: { fontSize: '12px', opacity: 0.9, lineHeight: 1.45, minWidth: 0, overflowWrap: 'anywhere' } }, summaryText)),
+            report && h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 } },
+              h('span', { style: { fontSize: '11px', opacity: 0.52 } }, shortTime(report.at)),
+              h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                'data-toggle': 'diagnosis-details',
+                'aria-expanded': doc.detailsOpen ? 'true' : 'false',
+                onClick: () => doc.setDetailsOpen((v) => !v),
+                style: miniBtnStyle(false),
+              }, doc.detailsOpen ? '收起详情 ▴' : doc.latestIssue ? '上次诊断 ▾' : '诊断详情 ▾'))),
+
+          doctorLoadError && h(NoticeBox, {
+            notice: { kind: 'warn', text: `读取诊断与代理状态失败：${doctorLoadError}` },
+            action: h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              onClick: () => { void onReloadDoctor() },
+              style: miniBtnStyle(false),
+            }, '重试加载'),
+          }),
+
+          h(NoticeBox, { notice: doc.doctorNotice }),
+
+          /* 4-layer diagnostic details — hidden by default until expanded or freshly run */
+          report && doc.detailsOpen && h('div', {
+            'data-panel': 'diagnosis-details',
+            style: {
+              paddingTop: '8px', borderTop: '1px solid rgba(128,128,128,0.14)',
+              display: 'grid', gap: '6px',
+            },
+          },
+            layers.map(([key, layer]) => h('div', {
+              key,
+              style: {
+                display: 'grid', gridTemplateColumns: '10px 120px 1fr',
+                gap: '8px', alignItems: 'baseline', fontSize: '12px',
+              },
+            },
+              h(StatusDot, { color: statusColor(layer.status), size: 7 }),
+              h('span', { style: { opacity: 0.7 } }, layer.label),
+              h('span', { style: { opacity: 0.9, minWidth: 0, overflowWrap: 'anywhere' } }, layer.detail || '—'))),
+            Array.isArray(report.actions) && report.actions.length > 0 && h('div', {
+              'data-panel': 'diagnosis-actions',
+              style: {
+                marginTop: '4px', padding: '7px 10px', borderRadius: '7px',
+                border: '1px solid rgba(63,185,80,0.4)', background: 'rgba(63,185,80,0.08)',
+                fontSize: '12px', display: 'grid', gap: '3px',
+              },
+            }, report.actions.map((act, i) => h('div', { key: i, style: { overflowWrap: 'anywhere' } }, `已执行：${act}`))),
+            Array.isArray(report.warnings) && report.warnings.length > 0 && h('div', {
+              'data-panel': 'diagnosis-warnings',
+              style: {
+                marginTop: '4px', padding: '7px 10px', borderRadius: '7px',
+                border: '1px solid rgba(210,153,34,0.4)', background: 'rgba(210,153,34,0.08)',
+                fontSize: '12px', display: 'grid', gap: '3px',
+              },
+            }, report.warnings.map((w, i) => h('div', { key: i, style: { overflowWrap: 'anywhere' } }, `提示：${w}`))))))
+    }
+
+    /* ---------------- Collapsible Clash & policy details ---------------- */
+    function ClashPolicyBody({ doc }) {
+      const clash = doc.clash
+      const ps = doc.proxySettings
+      const modeOptions = [
+        { id: 'clash_isolated', label: '独享节点（推荐）', desc: '插件自建轻量独立通道：不用开系统代理、不改 Clash 全局节点，关掉 Clash 也能用。' },
+        { id: 'clash_shared', label: '借用后台 Clash', desc: '不用开系统代理、零额外进程，直接借用后台运行中的 Clash 混合端口。' },
+        { id: 'custom', label: '自定义代理', desc: '填写 v2rayN / sing-box / 公司代理等任意 HTTP / HTTPS / SOCKS5 地址，无需系统代理。' },
+        { id: 'direct', label: '直连', desc: '彻底清空插件代理环境变量，直接连网（适合软路由、全局透明代理或海外主机）。' },
+        { id: 'inherit', label: '沿用 Codex', desc: '沿用本机 Codex 的网络设置。' },
+      ]
+      const currentOption = modeOptions.find((m) => m.id === doc.proxyMode) ?? modeOptions[modeOptions.length - 1]
+      const sysEnabled = ps?.systemProxy?.enabled
+      const proxyLocked = doc.networkBusy
+      const customNeedsSave = Boolean(doc.customProxyUrl || doc.savedProxyMode !== 'custom')
+      const showNodeList = doc.proxyMode === 'clash_isolated'
+      const isIsolatedFallback = ps.effective.fallbackUsed
+
+      const presetStallOptions = [
+        { v: '20', label: '20 秒（快速）' },
+        { v: '30', label: '30 秒' },
+        { v: '45', label: '45 秒（推荐）' },
+        { v: '60', label: '60 秒' },
+        { v: '90', label: '90 秒' },
+        { v: '120', label: '120 秒' },
+        { v: '0', label: '仅空闲超时' },
+      ]
+      const curStallStr = String(doc.stallTimeoutSec)
+      const stallOptions = presetStallOptions.some((opt) => opt.v === curStallStr)
+        ? presetStallOptions
+        : [
+          ...presetStallOptions.slice(0, -1),
+          { v: curStallStr, label: `${doc.stallTimeoutSec} 秒（自定义）` },
+          presetStallOptions[presetStallOptions.length - 1],
+        ]
+
+      const hasLatencyData = Object.keys(doc.delayMap).length > 0
+        || (clash.nodes ?? []).some((n) => typeof n.delay === 'number' && n.delay > 0)
+      const showSearch = doc.nodeOrder.length > 10
+      const searchQuery = String(showSearch ? doc.nodeSearch : '').trim().toLowerCase()
+      let rankCounter = 0
+      const annotatedNodes = doc.nodeOrder.map((name, origIdx) => {
+        const enabled = !doc.disabledSet.has(name)
+        if (enabled) rankCounter += 1
+        return { name, origIdx, enabled, rank: enabled ? rankCounter : null }
+      })
+      const visibleNodes = searchQuery
+        ? annotatedNodes.filter((item) => item.name.toLowerCase().includes(searchQuery))
+        : annotatedNodes
+
+      const dependentRowStyle = (clickable = true) => ({
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        gap: '12px', fontSize: '12px',
+        opacity: doc.doctorEnabled ? 1 : 0.48,
+        cursor: doc.doctorEnabled && clickable ? 'pointer' : 'default',
+        transition: 'opacity 150ms ease',
+      })
+
+      return h('fieldset', { disabled: proxyLocked, style: { display: 'grid', gap: '12px', minWidth: 0, margin: 0, padding: 0, border: 0 } },
+        /* Standalone proxy mode selector */
+        h('div', { 'data-section': 'standalone-proxy', style: { display: 'grid', gap: '8px' } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.8 } }, '插件独立代理（免开系统代理）'),
+            ps && h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11px' } },
+              sysEnabled != null && h('span', {
+                style: {
+                  padding: '2px 8px', borderRadius: '999px',
+                  background: sysEnabled ? 'rgba(128,128,128,0.16)' : 'rgba(63,185,80,0.16)',
+                  color: sysEnabled ? 'inherit' : COLOR_OK,
+                },
+              }, sysEnabled ? '系统代理：已开启' : '系统代理：已关闭'),
+              h('span', {
+                style: {
+                  padding: '2px 8px', borderRadius: '999px',
+                  background: ps.effective?.error ? 'rgba(248,81,73,0.16)' : (ps.effective?.fallbackUsed ? 'rgba(210,153,34,0.18)' : 'rgba(88,166,255,0.16)'),
+                  color: ps.effective?.error ? COLOR_ERR : (ps.effective?.fallbackUsed ? COLOR_WARN : 'inherit'),
+                },
+              }, `插件出口：${ps.effective?.label || ps.modeLabel}`))),
+
+          h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+            modeOptions.map((opt) => {
+              const active = doc.proxyMode === opt.id
+              return h('button', {
+                key: opt.id,
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                'data-proxy-mode': opt.id,
+                'aria-pressed': active ? 'true' : 'false',
+                disabled: proxyLocked,
+                onClick: () => { void doc.handleProxyModeChange(opt.id) },
+                style: {
+                  fontSize: '12px', padding: '5px 11px', borderRadius: '7px',
+                  border: active ? '1px solid rgba(63,185,80,0.65)' : '1px solid rgba(128,128,128,0.28)',
+                  background: active ? 'rgba(63,185,80,0.16)' : 'rgba(128,128,128,0.06)',
+                  color: 'inherit', fontWeight: active ? 600 : 400,
+                  cursor: proxyLocked ? 'default' : 'pointer',
+                  opacity: proxyLocked ? 0.58 : 1,
+                },
+              }, opt.label)
+            })),
+
+          h('div', { style: { fontSize: '11px', opacity: 0.64, lineHeight: 1.45 } }, currentOption.desc),
+
+          doc.proxyMode === 'custom' && h('div', { style: { display: 'grid', gap: '6px' } },
+            h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('input', {
+                type: 'password', autoComplete: 'off',
+                'data-input': 'custom-proxy-url',
+                value: doc.customProxyUrl,
+                placeholder: doc.maskedUrl ? '留空沿用 ' + doc.maskedUrl : '例如 http://127.0.0.1:7890',
+                disabled: proxyLocked,
+                onChange: (e) => doc.handleCustomProxyUrlChange(e.target.value),
+                onKeyDown: (e) => {
+                  if (e.key === 'Enter' && !proxyLocked) {
+                    e.preventDefault?.()
+                    void doc.handleSaveCustomProxy()
+                  }
+                },
+                style: {
+                  flex: '1 1 220px', minWidth: '160px', fontSize: '12px', padding: '5px 9px',
+                  borderRadius: '6px', border: '1px solid rgba(128,128,128,0.32)',
+                  background: 'rgba(128,128,128,0.06)', color: 'inherit',
+                },
+              }),
+              customNeedsSave && h('span', {
+                'data-badge': 'custom-proxy-dirty',
+                style: {
+                  fontSize: '10px', padding: '2px 7px', borderRadius: '999px',
+                  background: 'rgba(210,153,34,0.18)', color: COLOR_WARN, fontWeight: 600, whiteSpace: 'nowrap',
+                },
+              }, '待保存'),
+              h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                disabled: proxyLocked,
+                onClick: () => { void doc.handleTestCustomProxy() },
+                style: miniBtnStyle(proxyLocked),
+              }, doc.proxyTestBusy ? '测试中…' : '测试连通'),
+              h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                disabled: proxyLocked,
+                onClick: () => { void doc.handleSaveCustomProxy() },
+                style: miniBtnStyle(proxyLocked),
+              }, doc.proxyBusy ? '生效中…' : '保存并生效'))),
+
+          ps?.effective?.warning && h(NoticeBox, {
+            notice: { kind: 'warn', text: `提示：${ps.effective.warning}` },
+          }),
+
+          h(NoticeBox, { notice: doc.proxyNotice })),
+
+        h('div', { style: { height: '1px', background: 'rgba(128,128,128,0.14)' } }),
+
+        /* Policy toggles */
+        h('div', { style: { display: 'grid', gap: '8px' } },
+          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+            h('span', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.75 } }, '自动修复策略'),
+            h(SaveStatusBadge, { saveState: doc.saveState, saveError: doc.saveError })),
+          h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '12px' } },
+            h('div', { style: { minWidth: 0 } },
+              h('div', { style: { fontWeight: 500 } }, '消息无响应或报错时自动诊断修复'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '连接失败时，若尚未输出内容或交付工具调用，尝试自动恢复并重试一次。')),
+            h('input', {
+              type: 'checkbox',
+              checked: doc.doctorEnabled,
+              onChange: (e) => doc.handleToggleDoctor(e.target.checked),
+              style: { width: '15px', height: '15px', cursor: 'pointer', flexShrink: 0 },
+            })),
+          h('label', { style: dependentRowStyle(false) },
+            h('div', { style: { minWidth: 0 } },
+              h('div', { style: { fontWeight: 500 } }, '无响应自动触发诊断时长'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '发出消息后，等待模型首次响应的时间。对新请求生效。')),
+            h('select', {
+              className: 'dsh-gpt-select', 'aria-label': '首响应超时',
+              value: curStallStr,
+              disabled: !doc.doctorEnabled,
+              onChange: (e) => doc.handleStallTimeoutChange(e.target.value),
+              style: {
+                fontSize: '11px', padding: '4px 8px', borderRadius: '6px',
+                cursor: doc.doctorEnabled ? 'pointer' : 'default', flexShrink: 0,
+              },
+            }, stallOptions.map((opt) => h('option', { key: opt.v, value: opt.v }, opt.label)))),
+          h('label', { style: dependentRowStyle(true) },
+            h('div', { style: { minWidth: 0 } },
+              h('div', { style: { fontWeight: 500 } }, '节点异常时按下方优先级自动切换独享节点'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '检测候选节点到 ChatGPT 的延迟，只切换插件的独享节点。')),
+            h('input', {
+              type: 'checkbox',
+              checked: doc.clashEnabled,
+              disabled: !doc.doctorEnabled,
+              onChange: (e) => doc.handleToggleClash(e.target.checked),
+              style: { width: '15px', height: '15px', cursor: doc.doctorEnabled ? 'pointer' : 'default', flexShrink: 0 },
+            })),
+          showNodeList && h('label', { style: { ...dependentRowStyle(), opacity: 1, cursor: 'pointer' } },
+            h('div', null,
+              h('div', { style: { fontWeight: 500 } }, '独享节点不可用时允许借用共享 Clash'),
+              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
+                '关闭后启用严格独享，无法确认节点可用时停止转发。')),
+            h('input', {
+              type: 'checkbox', checked: doc.allowFallback,
+              onChange: e => doc.handleFallback(e.target.checked),
+              style: { width: '15px', height: '15px', cursor: 'pointer', flexShrink: 0 },
+            }))),
+
+        showNodeList && h('div', { style: { height: '1px', background: 'rgba(128,128,128,0.14)' } }),
+
+        /* Clash priority list (isolated sidecar or main Clash) */
+        showNodeList && h('div', null,
+          h('div', {
+            style: {
+              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+              gap: '8px', flexWrap: 'wrap', marginBottom: '10px',
+            },
+          },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 } },
+              h(StatusDot, { color: !clash.available ? COLOR_ERR : (isIsolatedFallback ? COLOR_WARN : COLOR_OK), size: 7 }),
+              h('span', { style: { fontSize: '12px', fontWeight: 600, overflowWrap: 'anywhere' } },
+                clash.available
+                  ? (clash.isolated
+                    ? `插件独享节点优先级（独立内核 ${clash.version || ''} · :${clash.mixedPort || '?'} · 不影响主 Clash）`
+                    : `Clash 节点优先级（mihomo ${clash.version || ''} · :${clash.mixedPort || '?'}）`)
+                  : (doc.proxyMode === 'clash_isolated' ? '插件独享内核未就绪' : 'Clash 控制器未连接')),
+              isIsolatedFallback && h('span', {
+                'data-badge': 'isolated-fallback',
+                title: clash.isolatedError || ps?.effective?.warning || undefined,
+                style: {
+                  fontSize: '10px', padding: '2px 7px', borderRadius: '999px',
+                  background: 'rgba(210,153,34,0.18)', border: '1px solid rgba(210,153,34,0.45)',
+                  color: COLOR_WARN, fontWeight: 600,
+                },
+              }, '当前借用共享 Clash')),
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+              h(SaveStatusBadge, { saveState: doc.saveState, saveError: doc.saveError }),
+              doc.proxyMode === 'clash_isolated' && h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                disabled: doc.syncBusy,
+                onClick: () => { void doc.handleSyncIsolatedNodes() },
+                style: miniBtnStyle(doc.syncBusy),
+              }, doc.syncBusy ? '同步中…' : '同步 Clash 节点'),
+              clash.available && h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                disabled: doc.testingNodes || doc.reloadingNodes,
+                onClick: doc.handleTestAllNodes,
+                style: miniBtnStyle(doc.testingNodes || doc.reloadingNodes),
+              }, doc.testingNodes ? '测速中…' : 'ChatGPT 测速'),
+              clash.available && h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                'data-action': 'sort-nodes-delay',
+                disabled: !hasLatencyData || doc.testingNodes || doc.reloadingNodes,
+                title: hasLatencyData ? '按延迟从低到高排序' : '请先点击「ChatGPT 测速」获取延迟',
+                onClick: doc.sortNodesByDelay,
+                style: miniBtnStyle(!hasLatencyData || doc.testingNodes || doc.reloadingNodes),
+              }, '按延迟排序'),
+              clash.available && h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                disabled: doc.reloadingNodes,
+                onClick: doc.resetDefaultOrder,
+                style: miniBtnStyle(doc.reloadingNodes),
+              }, '默认排序'),
+              h('button', {
+                type: 'button',
+                className: 'dsh-gpt-btn',
+                disabled: doc.reloadingNodes,
+                onClick: () => { void doc.handleReloadNodes() },
+                style: miniBtnStyle(doc.reloadingNodes),
+              }, doc.reloadingNodes ? '刷新中…' : '刷新节点'))),
+
+          clash.available && showSearch && h('div', {
+            style: { display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' },
+          },
+            h('input', {
+              type: 'text',
+              'data-input': 'node-search',
+              value: doc.nodeSearch,
+              placeholder: `搜索节点名称（共 ${doc.nodeOrder.length} 个）…`,
+              onChange: (e) => doc.setNodeSearch(e.target.value),
+              style: {
+                flex: '1 1 200px', minWidth: '140px', fontSize: '12px', padding: '4px 9px',
+                borderRadius: '6px', border: '1px solid rgba(128,128,128,0.28)',
+                background: 'rgba(128,128,128,0.06)', color: 'inherit',
+              },
+            }),
+            searchQuery && h('span', { style: { fontSize: '11px', opacity: 0.62, whiteSpace: 'nowrap' } }, `匹配 ${visibleNodes.length}/${doc.nodeOrder.length}`),
+            searchQuery && h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              onClick: () => doc.setNodeSearch(''),
+              style: miniBtnStyle(false),
+            }, '清空')),
+
+          !clash.available
+            ? h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
+              clash.error || '未读到独享节点，请先诊断连接或同步本机 Clash 节点。')
+            : h('div', null,
+              h('div', {
+                'data-node-list': showSearch ? 'scrollable' : 'flat',
+                style: {
+                  display: 'grid', gap: '5px',
+                  ...(showSearch ? { maxHeight: '360px', overflowY: 'auto', paddingRight: '4px' } : {}),
+                },
+              },
+                visibleNodes.length === 0
+                  ? h('div', { style: { fontSize: '12px', opacity: 0.6, padding: '8px 2px' } }, `未找到包含「${doc.nodeSearch}」的节点`)
+                  : visibleNodes.map(({ name, origIdx, enabled, rank }) => {
+                    const meta = doc.nodeMetaByName.get(name) ?? {}
+                    const isActive = clash.activeNode === name
+                    const isDragging = doc.dragIndex === origIdx
+                    const isDragOver = doc.dragOverIndex === origIdx && doc.dragIndex !== origIdx
+                    const tested = doc.delayMap[name]
+                    const delayVal = tested ? tested.delayMs : (meta.delay || 0)
+                    const delayOk = tested ? tested.ok : (meta.delay > 0 ? true : undefined)
+                    const delayText = tested
+                      ? (tested.ok ? `${tested.delayMs}ms` : '不可达')
+                      : (meta.delay > 0 ? `${meta.delay}ms` : '—')
+                    const delayTooltip = '单击测试该节点到 ChatGPT 的延迟'
+                    const canDrag = !searchQuery && !proxyLocked
+
+                    return h('div', {
+                      key: name,
+                      className: 'dsh-gpt-node-row',
+                      'data-dragging': isDragging ? 'true' : undefined,
+                      draggable: canDrag,
+                      onDragStart: canDrag ? (e) => {
+                        try {
+                          e.dataTransfer?.setData?.('text/plain', String(origIdx))
+                          if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+                        } catch {}
+                        doc.setDragIndex(origIdx)
+                      } : undefined,
+                      onDragOver: canDrag ? (e) => {
+                        e.preventDefault?.()
+                        if (doc.dragOverIndex !== origIdx) doc.setDragOverIndex(origIdx)
+                      } : undefined,
+                      onDragLeave: canDrag ? (e) => {
+                        if (e.currentTarget && e.relatedTarget && typeof e.currentTarget.contains === 'function' && e.currentTarget.contains(e.relatedTarget)) return
+                        if (doc.dragOverIndex === origIdx) doc.setDragOverIndex(null)
+                      } : undefined,
+                      onDrop: canDrag ? (e) => {
+                        e.preventDefault?.()
+                        let fromIdx = doc.dragIndex
+                        if (fromIdx === null) {
+                          const parsed = Number(e.dataTransfer?.getData?.('text/plain'))
+                          if (Number.isInteger(parsed)) fromIdx = parsed
+                        }
+                        if (fromIdx !== null && fromIdx !== origIdx) doc.moveItem(fromIdx, origIdx)
+                        doc.setDragIndex(null)
+                        doc.setDragOverIndex(null)
+                      } : undefined,
+                      onDragEnd: canDrag ? () => { doc.setDragIndex(null); doc.setDragOverIndex(null) } : undefined,
+                      style: {
+                        display: 'grid',
+                        gridTemplateColumns: '16px 28px 18px minmax(0, 1fr) auto auto',
+                        alignItems: 'center',
+                        gap: '8px',
+                        padding: '6px 9px',
+                        borderRadius: '7px',
+                        border: isDragging
+                          ? `1px dashed ${COLOR_INFO}`
+                          : isDragOver
+                            ? `1px solid ${COLOR_OK}`
+                            : isActive
+                              ? '1px solid rgba(63,185,80,0.45)'
+                              : '1px solid rgba(128,128,128,0.16)',
+                        background: isDragging
+                          ? 'rgba(88,166,255,0.12)'
+                          : isActive
+                            ? 'rgba(63,185,80,0.08)'
+                            : 'rgba(128,128,128,0.04)',
+                        opacity: isDragging ? 0.72 : (enabled ? 1 : 0.48),
+                        cursor: canDrag ? 'grab' : 'default',
+                        transition: 'border-color 120ms ease, background-color 120ms ease, opacity 120ms ease',
+                      },
+                    },
+                      h('span', { title: canDrag ? '拖动调整优先级' : '清空搜索词后可拖动排序', style: { fontSize: '12px', opacity: canDrag ? 0.45 : 0.2, userSelect: 'none' } }, '⋮⋮'),
+                      h('span', {
+                        style: {
+                          fontSize: '11px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
+                          opacity: enabled ? 0.8 : 0.5, textAlign: 'center',
+                        },
+                      }, enabled ? `#${rank}` : '跳过'),
+                      h('input', {
+                        type: 'checkbox',
+                        checked: enabled,
+                        disabled: isActive || proxyLocked, 'aria-label': '自动切换 ' + name,
+                        title: enabled ? '参与自动故障切换' : '已排除（不参与自动切换）',
+                        onChange: () => doc.toggleNodeEnabled(name),
+                        style: { cursor: 'pointer', margin: 0 },
+                      }),
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
+                        h('span', { title: name, style: { fontSize: '12px', fontWeight: isActive ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, name),
+                        isActive && h('span', {
+                          style: {
+                            fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+                            background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, flexShrink: 0,
+                          },
+                        }, '当前'),
+                        meta.type && h('span', {
+                          style: {
+                            fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+                            background: 'rgba(128,128,128,0.16)', opacity: 0.72, flexShrink: 0,
+                          },
+                        }, meta.type)),
+                      h('button', {
+                        type: 'button', disabled: !enabled || proxyLocked, 'aria-label': '测速 ' + name,
+                        onClick: () => doc.measure(name),
+                        title: delayTooltip,
+                        style: {
+                          border: 'none', background: 'transparent', cursor: enabled ? 'pointer' : 'default', padding: 0,
+                          fontSize: '11px', fontVariantNumeric: 'tabular-nums',
+                          color: delayColor(delayVal, delayOk), minWidth: '44px', textAlign: 'right',
+                        },
+                      }, delayText),
+                      h('div', { className: 'dsh-gpt-node-actions', style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+                        h('button', { type: 'button', className: 'dsh-gpt-btn', title: '上移', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, origIdx - 1), style: miniBtnStyle(origIdx === 0) }, '↑'),
+                        h('button', { type: 'button', className: 'dsh-gpt-btn', title: '下移', disabled: origIdx === doc.nodeOrder.length - 1, onClick: () => doc.moveItem(origIdx, origIdx + 1), style: miniBtnStyle(origIdx === doc.nodeOrder.length - 1) }, '↓'),
+                        h('button', { type: 'button', className: 'dsh-gpt-btn', title: '置顶', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, 0), style: miniBtnStyle(origIdx === 0) }, '顶'),
+                        h('button', {
+                          type: 'button',
+                          className: 'dsh-gpt-btn',
+                          disabled: isActive || !enabled || proxyLocked,
+                          onClick: () => doc.handleSelectNode(name),
+                          style: { ...miniBtnStyle(isActive || !enabled || proxyLocked), minWidth: '42px', textAlign: 'center' },
+                        }, doc.switchingNode === name ? '…' : '切换')))
+                  })),
+              h('div', { style: { fontSize: '11px', opacity: 0.52, marginTop: '6px' } },
+                searchQuery
+                  ? '筛选状态下可使用 ↑/↓/顶 或切换节点；清空搜索框即可拖动排序。'
+                  : '拖动条目或点 ↑/↓/顶 调整重试顺序，取消勾选则跳过该节点。')),
+          doc.clashNotice && h(NoticeBox, { notice: doc.clashNotice, style: { marginTop: '8px' } })))
+    }
+
+    // Adapt ChatGPT's owner-only network API to the ACP panel components.
+    function useDoctorController({ data, error, busy: refreshing }) {
+      const [info, setInfo] = React.useState(null)
+      const [loadError, setLoadError] = React.useState('')
+      const [pending, setPending] = React.useState(null)
+      const [result, setResult] = React.useState(null)
+      const [detailsOpen, setDetailsOpen] = React.useState(false)
+      const [editing, setEditing] = React.useState(false)
+      const [customProxyUrl, setCustomProxyUrl] = React.useState('')
+      const [nodeSearch, setNodeSearch] = React.useState('')
+      const [dragIndex, setDragIndex] = React.useState(null)
+      const [dragOverIndex, setDragOverIndex] = React.useState(null)
+      const lock = React.useRef(false)
+      const busy = !!pending || refreshing
+
+      async function act(action, params = {}) {
+        if (lock.current) return
+        lock.current = true
+        setPending({ action, ...params })
+        setResult(null)
+        const diagnostic = action === 'diagnose' || action === 'repair'
+        const change = ['save', 'select', 'sync'].includes(action)
+        try {
+          const next = await post('network', { action, ...params })
+          setInfo(next)
+          setLoadError('')
+          if (next.notice) {
+            const failed = action === 'measure' && next.nodes?.find(n => n.name === params.node)?.failed
+            setResult({ action, kind: failed ? 'warn' : 'ok', text: next.notice })
+          }
+          if (diagnostic) {
+            setDetailsOpen(true)
+            if (next.status) publish({ data: next.status, error: '', at: Date.now() })
+            else if (next.report) publish({ data: null, error: next.report.summary })
+          }
+          if (change) {
+            setEditing(false)
+            setCustomProxyUrl('')
+            setNodeSearch('')
+            void refresh(true, true)
+          }
+        } catch (err) {
+          const text = err.message || '操作失败，请重试。'
+          if (action === 'read') setLoadError(text)
+          else {
+            setResult({ action, kind: 'error', text })
+            // Re-read the confirmed state, never retry a write.
+            if (change || action === 'priority') {
+              try { setInfo(await post('network', { action: 'read' })) }
+              catch (readError) { setLoadError(readError.message) }
+            }
+          }
+        } finally {
+          lock.current = false
+          setPending(null)
+        }
+      }
+
+      React.useEffect(() => {
+        void act('read')
+        // The composer badge may have been subscribed long before this panel.
+        if (Date.now() - snapshot.at > 60_000) void refresh()
+      }, [])
+      // Status can start the core or change the active node after the initial read.
+      React.useEffect(() => {
+        if (pending || refreshing || !info || loadError || !data?.sampledAt || !info.sampledAt || data.sampledAt <= info.sampledAt) return
+        if (info.mode === 'clash_isolated' && !info.sharedFallback && data?.route?.activeNode &&
+            !info.nodes?.some(n => n.active && n.name === data.route.activeNode)) {
+          void act('read')
+        }
+      }, [data, pending, refreshing, info, loadError])
+
+      const current = data && (!info || data.sampledAt > info.sampledAt) ? data : info
+      const route = current?.route || {}
+      const nodes = info?.nodes || []
+      const nodeOrder = mergeOrderedNodes(nodes, info?.nodePriority)
+      const disabledSet = new Set(nodes.filter(n => n.disabled).map(n => n.name))
+      const nodeMetaByName = new Map(nodes.map(n => [n.name, n]))
+      const delayMap = Object.create(null)
+      for (const node of nodes) {
+        if (node.failed || node.delay) delayMap[node.name] = { ok: !node.failed, delayMs: node.delay }
+      }
+      const priority = (order, disabled = disabledSet) => act('priority', { order, disabled: [...disabled] })
+      const latency = name => delayMap[name]?.delayMs || Infinity
+      const proxyMode = editing ? 'custom' : info?.mode
+      const label = [route.actual || data?.network || '待连接', route.activeNode].filter(Boolean).join(' · ')
+      const action = pending?.action
+      const notice = (...actions) => actions.includes(result?.action) ? result : null
+      const saving = ['policy', 'priority'].includes(action)
+      const saveNotice = notice('policy', 'priority')
+      const report = current?.report
+      const connected = data && !error
+      return {
+        current, route, info, busy, networkBusy: !!pending, loadError, reload: () => act('read'),
+        report, history: current?.history || [], detailsOpen, setDetailsOpen,
+        tone: error ? COLOR_ERR : !connected ? COLOR_MUTED : data.warning ? COLOR_WARN : COLOR_OK,
+        latestIssue: report?.ok && (error || data?.warning || route.warning),
+        summary: error || data?.warning || (connected ? label + ' · Codex 运行中' : '正在读取连接状态…'),
+        runningAction: action === 'diagnose' ? 'check' : action,
+        handleRunDoctor: kind => act(kind === 'check' ? 'diagnose' : 'repair'),
+        doctorNotice: notice('diagnose', 'repair'),
+        proxySettings: {
+          systemProxy: { enabled: info?.systemProxy },
+          effective: { label, error: route.actual === '不可用', warning: route.warning, fallbackUsed: info?.sharedFallback },
+        },
+        proxyMode, savedProxyMode: info?.mode, maskedUrl: info?.custom, customProxyUrl,
+        proxyBusy: action === 'save', proxyTestBusy: action === 'testCustom',
+        proxyNotice: notice('save', 'testCustom'),
+        handleProxyModeChange(mode) {
+          setResult(null)
+          if (mode === 'custom') return setEditing(true)
+          setEditing(false)
+          setCustomProxyUrl('')
+          if (mode !== info.mode || route.warning || route.actual === '不可用') return act('save', { mode })
+        },
+        handleCustomProxyUrlChange(value) { setCustomProxyUrl(value); setResult(null) },
+        handleTestCustomProxy: () => act('testCustom', { custom: customProxyUrl.trim() }),
+        handleSaveCustomProxy: () => act('save', { mode: 'custom', custom: customProxyUrl.trim() }),
+        saveState: saving ? 'saving' : !saveNotice ? 'idle' : saveNotice.kind === 'error' ? 'error' : 'saved',
+        saveError: saveNotice?.text,
+        doctorEnabled: info?.autoRepair !== false, stallTimeoutSec: (info?.firstTimeout ?? 45000) / 1000,
+        clashEnabled: info?.autoFailover !== false, allowFallback: info?.allowSharedFallback !== false,
+        handleToggleDoctor: autoRepair => act('policy', { autoRepair }),
+        handleStallTimeoutChange: value => act('policy', { firstTimeout: Number(value) * 1000 }),
+        handleToggleClash: autoFailover => act('policy', { autoFailover }),
+        handleFallback: allowSharedFallback => act('save', { mode: 'clash_isolated', allowSharedFallback }),
+        clash: {
+          available: nodes.length > 0, nodes,
+          activeNode: info?.sharedFallback || route.actual === '不可用' ? null : nodes.find(n => n.active && !n.disabled)?.name,
+          isolated: true, version: route.core?.version, mixedPort: route.core?.port,
+        },
+        nodeOrder, disabledSet, nodeMetaByName, delayMap, nodeSearch, setNodeSearch,
+        dragIndex, setDragIndex, dragOverIndex, setDragOverIndex,
+        syncBusy: action === 'sync', testingNodes: action === 'measureAll', reloadingNodes: action === 'read',
+        switchingNode: action === 'select' ? pending.node : '',
+        clashNotice: notice('sync', 'measureAll', 'measure', 'select'),
+        handleSyncIsolatedNodes: () => act('sync'),
+        handleReloadNodes: () => act('read'),
+        handleTestAllNodes: () => act('measureAll'),
+        measure: node => act('measure', { node }),
+        handleSelectNode: node => act('select', { node }),
+        resetDefaultOrder: () => priority(nodes.map(n => n.name)),
+        sortNodesByDelay: () => priority([...nodeOrder].sort((a, b) => latency(a) - latency(b))),
+        toggleNodeEnabled(name) {
+          const disabled = new Set(disabledSet)
+          if (!disabled.delete(name)) disabled.add(name)
+          return priority(nodeOrder, disabled)
+        },
+        moveItem(from, to) {
+          if (from === to || !nodeOrder[from] || !nodeOrder[to]) return
+          const order = [...nodeOrder]
+          order.splice(to, 0, ...order.splice(from, 1))
+          return priority(order)
+        },
+      }
+    }
+
+    function Panel() {
+      useMinuteTick()
+      const state = useStatus()
+      const { busy, data, error, at } = state
+      const doc = useDoctorController(state)
+      const { route, current, proxySettings: ps, loadError: doctorLoadError, reload: loadDoctor } = doc
+      const { runtime, lastRecovery, lastUsage } = current || {}
+      const { context, stats, lastFailure } = runtime || {}
+      const gateway = route.gateway
+      const plan = planLabels.get(data?.planType)
+      const subtitle = error ? 'Codex 连接异常' : data ? '已通过 Codex 登录' : '正在连接 Codex…'
+      const headerTimeText = ago(at)
+      const manualRefreshing = doc.busy
+      const manualRefresh = async () => { await refresh(true); await loadDoctor() }
+      const displayModels = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
+      const modelsSummary = displayModels.length + ' 个模型 · 动态拉取 · Codex'
+      const modelsBusy = busy
+      const refreshModelsNow = () => refresh(true)
+      const modelsNotice = error ? { kind: 'error', text: error } : null
+      const logsSummary = doc.history.length + ' 条记录'
+      const system = ps.systemProxy.enabled
+      const clashSummary = ps.effective.label + (system == null ? '' : system ? ' · 系统代理已开' : ' · 系统代理已关')
+      const connSummary = runtime?.connected ? '本机 Codex · 已连接' : '本机 Codex · 未连接'
+      const windows = data?.windows || []
+      const loadingQuota = !data && !error
+      const hasGoodQuota = windows.length > 0
+      const forceRefreshQuota = refreshModelsNow
+      const header = h('div', {
+        style: {
+          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+          gap: '16px', flexWrap: 'wrap',
+        },
+      },
+        h('div', { style: { minWidth: 0, flex: '1 1 220px' } },
+          h('div', { style: { fontSize: '15px', fontWeight: 600 } }, 'ChatGPT (Yulia)'),
+          h('div', {
+            style: {
+              fontSize: '12px',
+              opacity: error ? 1 : 0.65,
+              color: error ? COLOR_ERR : 'inherit',
+              marginTop: '2px',
+              overflowWrap: 'anywhere',
+            },
+          }, subtitle)),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 } },
+          h('span', { style: { fontSize: '11px', opacity: 0.55 } }, headerTimeText),
+          h('button', {
+            type: 'button',
+            className: 'dsh-gpt-btn',
+            onClick: manualRefresh,
+            disabled: manualRefreshing,
+            style: btnStyle(manualRefreshing),
+          }, busy ? '刷新中…' : '刷新')))
+
+      return h('div', { style: { maxWidth: '720px' } },
+        header,
+
+        /* 1. Diagnosis stays on top (compact summary + collapsible 4-layer details) */
+        h(TopDiagnosisSection, {
+          doc,
+          doctorLoadError,
+          onReloadDoctor: loadDoctor,
+        }),
+
+        /* 2. Quota moved right below Diagnosis */
+        h('div', { 'data-section': 'quota' },
+          h(SectionTitle, { marginTop: '16px' }, '订阅额度'),
+          plan && h('div', {
+            'data-plan': data.planType, title: 'Codex · ' + data.planType,
+            style: { fontSize: '12px', fontWeight: 600, opacity: 0.85, marginBottom: '6px' },
+          }, 'ChatGPT ' + plan),
+          loadingQuota
+            ? h('div', { style: { ...card, height: '96px', opacity: 0.5, fontSize: '12px', display: 'flex', alignItems: 'center' } }, '正在读取订阅额度…')
+            : !hasGoodQuota
+              ? h('div', { 'data-quota-error': 'true', style: { ...card, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
+                h('span', { style: { fontSize: '12px', opacity: 0.85, minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' } }, error || data?.warning || '暂时读不到订阅额度'),
+                h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: forceRefreshQuota, disabled: manualRefreshing, style: miniBtnStyle(manualRefreshing) }, manualRefreshing ? '刷新中…' : '重试读取'))
+              : h('div', { 'data-quota-windows': windows.length, style: { display: 'grid', gap: '10px',
+                gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))' } },
+                windows.map((w, i) => h(WindowCard, {
+                  key: i,
+                  title: formatWindowLabel({ window: w.minutes === 300 ? '5h' : w.minutes === 10080 ? 'weekly' : '',
+                    label: w.minutes ? period(w.minutes) + '额度' : '' }),
+                  bucket: {
+                    remaining: w.remaining / 100,
+                    resetTime: resetDate(w)?.toISOString(),
+                  },
+                })))),
+
+        /* 3. Secondary / verbose sections collapsed by default */
+        h('div', { 'data-section': 'collapsibles', style: { display: 'grid', gap: '8px', marginTop: '16px' } },
+          /* Repair & diagnostic log — hidden by default */
+          h(CollapsibleSection, {
+            id: 'logs',
+            title: '排查日志',
+            summary: logsSummary,
+            defaultOpen: false,
+          },
+            doc.history.length > 0
+              ? h('div', { style: { display: 'grid', gap: '6px' } },
+                doc.history.map((item, i) => h('div', {
+                  key: `${item.at}-${i}`,
+                  style: {
+                    display: 'grid', gridTemplateColumns: '62px 10px 1fr',
+                    gap: '8px', alignItems: 'baseline', fontSize: '12px',
+                    paddingTop: i === 0 ? 0 : '6px',
+                    borderTop: i === 0 ? 'none' : '1px solid rgba(128,128,128,0.12)',
+                  },
+                },
+                  h('span', { style: { fontSize: '11px', opacity: 0.55, fontVariantNumeric: 'tabular-nums' } }, shortTime(item.at)),
+                  h(StatusDot, { color: item.ok ? COLOR_OK : COLOR_ERR, size: 7 }),
+                  h('span', { style: { opacity: 0.88, minWidth: 0, overflowWrap: 'anywhere' } }, item.summary || item.rootCause))))
+              : h('div', { style: { fontSize: '12px', opacity: 0.6 } }, '暂无诊断或自动修复记录。')),
+
+          /* Proxy, policy & Clash node priority — hidden by default */
+          h(CollapsibleSection, {
+            id: 'clash',
+            title: '代理与节点优先级',
+            summary: clashSummary,
+            summaryColor: ps?.effective?.error ? COLOR_ERR : (ps?.effective?.fallbackUsed ? COLOR_WARN : undefined),
+            defaultOpen: false,
+          }, doc.info ? h(ClashPolicyBody, { doc })
+            : h(NoticeBox, { notice: doctorLoadError || '正在读取代理设置…' })),
+
+          /* Models list — hidden by default */
+          h(CollapsibleSection, {
+            id: 'models',
+            title: '模型列表',
+            summary: modelsSummary,
+            summaryColor: modelsNotice?.kind === 'error' ? COLOR_ERR : undefined,
+            defaultOpen: false,
+            action: h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              onClick: refreshModelsNow,
+              disabled: doc.busy,
+              style: miniBtnStyle(doc.busy),
+            }, modelsBusy ? '拉取中…' : '刷新模型'),
+          },
+            h('div', { style: { display: 'grid', gap: '8px' } },
+              modelsNotice && h(NoticeBox, { notice: modelsNotice }),
+              displayModels.length > 0
+                ? h('div', { style: { display: 'grid', gap: '7px' } },
+                  displayModels.map((model) => h('div', {
+                    key: `${model.provider ?? ''}-${model.id}`,
+                    style: {
+                      display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                      gap: '10px', flexWrap: 'wrap', padding: '8px 10px',
+                      borderRadius: '8px', border: '1px solid rgba(128,128,128,0.16)',
+                      background: 'rgba(128,128,128,0.04)',
+                    },
+                  },
+                    h('div', { style: { minWidth: 0 } },
+                      h('div', { style: { fontSize: '12px', fontWeight: 500, overflowWrap: 'anywhere' } }, model.name),
+                      h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '1px', overflowWrap: 'anywhere' } }, model.id)),
+                    h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                      (model.efforts ?? []).length > 0
+                        ? model.efforts.map((effort) => {
+                          const isDefault = effort === model.defaultEffort
+                          const effortText = ({ xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' })[effort] || effort
+                          return h('span', {
+                            key: effort,
+                            title: isDefault ? `上游默认思考强度（${effort}）` : (effortText !== effort ? effort : undefined),
+                            style: {
+                              fontSize: '11px', padding: '1px 7px', borderRadius: '999px',
+                              background: isDefault ? 'rgba(88,166,255,0.18)' : 'rgba(128,128,128,0.16)',
+                              border: isDefault ? '1px solid rgba(88,166,255,0.45)' : '1px solid transparent',
+                              opacity: isDefault ? 0.95 : 0.8,
+                            },
+                          }, effortText)
+                        })
+                        : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
+                : h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
+                  modelsBusy
+                    ? '正在从上游动态发现模型列表…'
+                    : '暂无可用模型（可点击右上角「刷新模型」重新拉取）。'))),
+
+          /* Connection & security details — hidden by default */
+          h(CollapsibleSection, {
+            id: 'connection',
+            title: '连接与安全详情',
+            summary: connSummary,
+            summaryColor: route.warning || error ? COLOR_WARN : undefined,
+            defaultOpen: false,
+          },
+            h('div', null,
+              h(Line, { label: '通路' }, '本机 Codex app-server · ' + (runtime?.connected ? '已连接' : '未连接')),
+              h(Line, { label: '工具' }, '由 DSH 执行并回传结果'),
+              h(Line, { label: '代理' }, ps.effective.label),
+              plan && h(Line, { label: '订阅' }, 'ChatGPT ' + plan + ' · Codex 套餐标识 ' + data.planType),
+              route.warning && h(NoticeBox, { notice: { kind: 'warn', text: route.warning } }),
+              route.lastSync && h(Line, { label: '节点同步' }, shortTime(route.lastSync)),
+              h(Line, { label: '额度' }, '通过本机 Codex 查询 ChatGPT 订阅额度'),
+              h(Line, { label: '凭证' }, '复用本机 Codex 登录，如需重新登录请运行 codex login'),
+              runtime && h(Line, { label: '运行诊断' }, runtime.active + ' 个请求处理中 · ' + runtime.waiting +
+                ' 个排队 · ' + runtime.pendingTools + ' 个工具待回传'),
+              runtime && h(Line, { label: '线程' }, runtime.threads + '/' + runtime.maxThreads + ' · 创建中 ' + runtime.creating),
+              context && h(Line, { label: '最近上下文' }, context.model + ' · ' + (context.purpose === 'compaction' ? '摘要' : '对话') +
+                ' · 约 ' + context.occupied + ' / ' + context.budget + ' token · DSH 窗口 ' + context.advertised +
+                ' · Codex 窗口 ' + (context.measured || '待上报'),
+                h('div', { title: '剩余输入预算 ' + percent(1 - context.occupied / context.budget) },
+                  h(Meter, { fraction: 1 - context.occupied / context.budget }))),
+              stats && h(Line, { label: '本次运行' }, '完成 ' + stats.completed + ' · 工具步骤 ' + stats.toolSteps +
+                ' · 取消 ' + stats.cancelled + ' · 失败 ' + stats.failed + ' · 重试 ' + stats.recoveries + ' · ' + stats.tokens + ' token'),
+              gateway?.listening && h(Line, { label: '本机网关' }, '活动隧道 ' + gateway.active + ' · 请求 ' + gateway.total + ' · 失败 ' + gateway.failed),
+              lastFailure && h(Line, { label: '最近失败' }, shortTime(lastFailure.at) + ' · ' + lastFailure.code),
+              lastRecovery && h(Line, { label: '最近恢复' }, shortTime(lastRecovery.at) + ' · ' + lastRecovery.code + ' · ' + lastRecovery.action),
+              lastUsage && h(Line, { label: '最近用量' }, lastUsage.model + ' · 输入 ' + lastUsage.inputTokens +
+                ' · 缓存读取 ' + lastUsage.cacheReadTokens + ' · 缓存写入 ' + lastUsage.cacheWriteTokens +
+                ' · 输出 ' + lastUsage.outputTokens + ' · 合计 ' + lastUsage.turnTokens),
+              h('div', { style: { fontSize: '11px', opacity: 0.48, marginTop: '8px' } },
+                '代理配置与节点优先级保存在 ~/.dsh/dsh-gpt-yulia.local.json。运行统计与排查日志在热重载后重置。')))),
+      )
+    }
+
+    /* ---------------- composer badge & shared styles ---------------- */
+    const BADGE_STYLE_ID = 'dsh-gpt-quota-badge-style'
+    const BADGE_STYLE_CSS = [
+      '@keyframes dsh-gpt-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }',
+      '.dsh-gpt-badge {',
+      '  display: inline-flex; align-items: center; gap: 5px;',
+      '  font-size: 12px; line-height: 1.4; padding: 2px 6px;',
+      '  border-radius: 6px; border: none; background: transparent; color: inherit;',
+      '  opacity: 0.72; white-space: nowrap; font-variant-numeric: tabular-nums;',
+      '  cursor: pointer; transition: opacity 150ms ease, background-color 150ms ease;',
+      '}',
+      '.dsh-gpt-badge:hover:not(:disabled) { opacity: 0.98; background: rgba(128,128,128,0.14); }',
+      '.dsh-gpt-badge:active:not(:disabled) { background: rgba(128,128,128,0.22); }',
+      '.dsh-gpt-badge:focus-visible { outline: 1px solid rgba(128,128,128,0.55); outline-offset: 1px; }',
+      '.dsh-gpt-badge[data-busy="true"] { cursor: progress; opacity: 0.88; }',
+      '.dsh-gpt-spin { animation: dsh-gpt-spin 0.85s linear infinite; transform-origin: center; }',
+      '.dsh-gpt-icon-ok { stroke: var(--dsh-color-success, var(--dsh-success, #3fb950)); }',
+      '.dsh-gpt-icon-warn { stroke: var(--dsh-color-warning, var(--dsh-warning, #d29922)); }',
+      '.dsh-gpt-btn { transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease; }',
+      '.dsh-gpt-btn:hover:not(:disabled) { background: rgba(128,128,128,0.14) !important; }',
+      '.dsh-gpt-btn:active:not(:disabled) { background: rgba(128,128,128,0.22) !important; }',
+      '.dsh-gpt-btn:focus-visible { outline: 2px solid var(--dsh-color-info, rgba(88,166,255,0.7)); outline-offset: 1px; }',
+      '.dsh-gpt-collapse-btn:hover { background: rgba(128,128,128,0.08) !important; }',
+      '.dsh-gpt-collapse-btn:focus-visible { outline: 2px solid var(--dsh-color-info, rgba(88,166,255,0.7)); outline-offset: -1px; }',
+      '.dsh-gpt-select {',
+      '  background: var(--dsh-surface-subtle, var(--dsh-bg-secondary, rgba(128,128,128,0.12)));',
+      '  color: var(--dsh-text-primary, inherit);',
+      '  border: 1px solid var(--dsh-border-default, rgba(128,128,128,0.32));',
+      '}',
+      '.dsh-gpt-select option {',
+      '  background-color: var(--dsh-surface-elevated, var(--dsh-bg-primary, Canvas));',
+      '  color: var(--dsh-text-primary, CanvasText);',
+      '}',
+      '@media (max-width: 560px) {',
+      '  .dsh-gpt-node-row { grid-template-columns: 14px 26px 16px minmax(0, 1fr) auto !important; }',
+      '  .dsh-gpt-node-actions { grid-column: 1 / -1; justify-content: flex-end; }',
+      '}',
+    ].join('\n')
+
+    function ensureBadgeStyles() {
+      if (typeof document === 'undefined' || !document.head) return null
+      let style = document.getElementById(BADGE_STYLE_ID)
+      if (style) {
+        style.textContent = BADGE_STYLE_CSS
+        return style
+      }
+      style = document.createElement('style')
+      style.id = BADGE_STYLE_ID
+      style.textContent = BADGE_STYLE_CSS
+      document.head.appendChild(style)
+      return style
+    }
+
+    function installBadgeStyles() {
+      const style = ensureBadgeStyles()
+      return () => {
+        if (!style) return
+        try {
+          if (typeof style.remove === 'function') style.remove()
+          else style.parentNode?.removeChild?.(style)
+        } catch {}
+      }
+    }
+
+    function RefreshIcon({ spinning = false }) {
+      return h('svg', {
+        width: 12,
+        height: 12,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        stroke: 'currentColor',
+        strokeWidth: 1.6,
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+        'aria-hidden': 'true',
+        className: spinning ? 'dsh-gpt-spin' : undefined,
+        style: { flexShrink: 0, opacity: spinning ? 0.95 : 0.6 },
+      },
+        h('path', { d: 'M13.5 8a5.5 5.5 0 1 1-1.45-3.72' }),
+        h('path', { d: 'M13.5 2.5v2.8h-2.8' }),
+      )
+    }
+
+    return {
+      inject: ['slots', 'modelDirectories'],
+      apply(ctx) {
+        if (ctx.effect) ctx.effect(() => installBadgeStyles())
+        else ensureBadgeStyles()
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name: 'settings.section', id: 'dsh-gpt-yulia-settings', order: 18, label: () => 'ChatGPT 订阅',
+        }, Panel))
+        const install = scope => {
+          const directories = scope.get?.('modelDirectories') ?? ctx.get?.('modelDirectories')
+          if (!directories?.directoryFor) return
+          scope.slots.inject('conversation.input.right', () => scope.slots.register({
+            name: 'conversation.input.right', id: 'dsh-gpt-yulia-quota', order: 18,
+            inject: sessionId => ({ directory: directories.directoryFor(sessionId).store }),
+          }, Badge))
+        }
+        if (ctx.get?.('remote.session') === undefined) install(ctx)
+        else ctx.inject(['remote.session'], install)
+      },
+    }
+  },
+})

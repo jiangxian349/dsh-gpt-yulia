@@ -1,0 +1,47 @@
+{
+  "name": "dsh-gpt-yulia",
+  "version": "1.2.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "ChatGPT models in DeepSeek Harness via the official Codex app server, with DSH tools, streaming, images and subscription usage.",
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "*.js",
+    "proxy",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/adapter.test.mjs test/client.test.mjs test/proxy-gateway.test.mjs test/mihomo-sidecar.test.mjs test/network.test.mjs",
+    "test:summary": "node test/real-summary.mjs",
+    "test:long": "node test/real-long.mjs",
+    "test:soak": "node test/real-soak.mjs",
+    "test:soak:offline": "node test/offline-soak.mjs",
+    "test:mihomo:local": "node test/local-mihomo.mjs",
+    "test:real": "node test/real-host.mjs",
+    "test:dsh": "node test/dsh-host.mjs",
+    "test:dsh:offline": "node test/dsh-host.mjs --offline"
+  }
+}

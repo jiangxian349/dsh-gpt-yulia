@@ -1,0 +1,50 @@
+{
+  "name": "dsh-gpt-yulia",
+  "version": "1.2.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "ChatGPT models in DeepSeek Harness via the official Codex app server, with DSH tools, streaming, images and subscription usage.",
+  "engines": {
+    "node": ">=20.12.0"
+  },
+  "exports": {
+    ".": "./chatgpt/index.js",
+    "./client": "./chatgpt/client.js",
+    "./locale/*.json": "./chatgpt/locale/*.json",
+    "./icon": "./chatgpt/icon.svg"
+  },
+  "files": [
+    "chatgpt/*.js",
+    "chatgpt/proxy",
+    "chatgpt/cordis.patch.yml",
+    "chatgpt/locale",
+    "chatgpt/icon.svg",
+    "dsh-gpt-yulia.local.example.json",
+    "README.en.md",
+    "CHANGELOG.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./chatgpt/cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "npm test --prefix chatgpt",
+    "test:real": "npm run test:real --prefix chatgpt",
+    "test:summary": "npm run test:summary --prefix chatgpt",
+    "test:long": "npm run test:long --prefix chatgpt",
+    "test:soak": "npm run test:soak --prefix chatgpt",
+    "test:soak:offline": "npm run test:soak:offline --prefix chatgpt",
+    "test:mihomo:local": "npm run test:mihomo:local --prefix chatgpt",
+    "test:dsh": "npm run test:dsh --prefix chatgpt",
+    "test:dsh:offline": "npm run test:dsh:offline --prefix chatgpt"
+  }
+}

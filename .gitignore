@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.tgz
+*.zip
+*.log
+*.bak
+*.bak-*
+*.local.json
+.env
+.DS_Store

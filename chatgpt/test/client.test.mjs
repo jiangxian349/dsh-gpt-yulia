@@ -1,0 +1,221 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
+
+test('client registers separate slots, displays the badge only for ChatGPT and cleans up polling', async () => {
+  let definition, polling, posted
+  const components = new Map()
+  const window = {
+    __ModuleLoader__: { load(plugin) { definition = plugin } },
+    setInterval(fn) { polling = fn; return 12 },
+    clearInterval(timer) { assert.equal(timer, 12); polling = null },
+  }
+  const fetch = async (path, options) => {
+    posted = { path, force: JSON.parse(options.body).force }
+    return Response.json({ ok: true, models: ['Test'], planType: 'prolite', windows: [{ minutes: 10080, remaining: 87 }] })
+  }
+  vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), { window, fetch })
+  assert.equal(definition.id, 'dsh-gpt-yulia')
+  let subscribe
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore(listener, read) { subscribe = listener; return read() },
+  }
+  definition.factory(() => React).apply({
+    slots: {
+      inject: (_id, fn) => fn(),
+      register(meta, component) { components.set(meta.id, component) },
+    },
+    get: key => key === 'modelDirectories' ? { directoryFor() {} } : undefined,
+  })
+  assert.ok(components.has('dsh-gpt-yulia-settings'))
+  const badge = components.get('dsh-gpt-yulia-quota')
+  const props = provider => ({ directory: { getSnapshot: () => ({ current: { provider } }) } })
+  assert.equal(badge(props('antigravity')), null)
+  const view = badge(props('chatgpt-yulia'))
+  view.type()
+  const dispose = subscribe(() => {})
+  await new Promise(r => setImmediate(r))
+  assert.deepEqual(posted, { path: '/api/dsh-gpt-yulia/status', force: false })
+  assert.equal(view.type().children[0], 'Pro · 周额度 87%')
+  assert.match(view.type().props.title, /ChatGPT Pro\n周额度剩余 87%/)
+  view.type().props.onClick({ stopPropagation() {} })
+  assert.equal(posted.force, true)
+  assert.ok(polling)
+  dispose()
+  assert.equal(polling, null)
+})
+
+// Mount the actual slot, including children and hooks, without an Electron window.
+async function mount(t, respond) {
+  let plugin, panel, cursor, tree, subscribed
+  const state = [], cleanups = [], effects = [], actions = []
+  const window = {
+    __ModuleLoader__: { load(p) { plugin = p } },
+    setInterval: () => 1, clearInterval() {},
+  }
+  const fetch = async (url, request) => {
+    const body = JSON.parse(request.body)
+    const route = url.split('/').at(-1)
+    if (route === 'network') actions.push(body)
+    const result = await respond(route, body)
+    return result instanceof Response ? result : Response.json(result)
+  }
+  vm.runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), {
+    window, fetch, setTimeout: fn => setImmediate(fn),
+  })
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useSyncExternalStore(subscribe, read) {
+      if (!subscribed) cleanups.push(subscribed = subscribe(() => {}))
+      return read()
+    },
+    useEffect(fn, deps) {
+      const i = cursor++
+      if (!state[i] || deps.some((value, k) => value !== state[i][k])) effects.push(fn)
+      state[i] = deps
+    },
+    useRef(initial) { return state[cursor++] ??= { current: initial } },
+    useReducer(fn, initial) {
+      const [value, set] = React.useState(initial)
+      return [value, arg => set(old => fn(old, arg))]
+    },
+    useState(initial) {
+      const i = cursor++
+      if (!(i in state)) state[i] = initial
+      return [state[i], next => { state[i] = typeof next === 'function' ? next(state[i]) : next }]
+    },
+  }
+  plugin.factory(() => React).apply({
+    slots: { inject: (_id, fn) => fn(), register(meta, value) { if (meta.name === 'settings.section') panel = value } },
+  })
+  const render = n => {
+    if (!n?.type) return n
+    const { type, props, children } = n
+    if (typeof type === 'function') return render(type({ ...props, children: children.length === 1 ? children[0] : children }))
+    return { type, props, children: children.flat(Infinity).map(render) }
+  }
+  function draw() {
+    cursor = 0
+    tree = render(panel())
+    for (const effect of effects.splice(0)) cleanups.push(effect())
+  }
+  async function flush() {
+    for (let i = 0; i < 5; i++) {
+      await new Promise(resolve => setImmediate(resolve))
+      draw()
+    }
+  }
+  t.after(() => cleanups.forEach(fn => fn?.()))
+  const all = (n = tree) => n?.type ? [n, ...n.children.flatMap(c => c == null ? [] : all(c))] : []
+  const text = (n = tree) => n?.type ? n.children.map(c => c == null ? '' : text(c)).join('') : typeof n === 'string' ? n : ''
+  const find = (key, value, root) => all(root).find(n => n.props[key] === value)
+  const button = (label, root) => all(root).find(n => n.type === 'button' && text(n) === label)
+  const click = async n => {
+    assert.ok(n && !n.props.disabled, 'expected enabled button')
+    n.props.onClick()
+    await flush()
+  }
+  const expand = id => click(find('aria-expanded', 'false', find('data-collapsible', id)))
+  draw()
+  await flush()
+  return { actions, text, all, find, button, click, expand, flush }
+}
+
+test('Pro uses a single full-width weekly card, retains 0%, and clears it after switching plans', async t => {
+  let status = { ok: true, planType: 'prolite', windows: [{ remaining: 0, minutes: 10080, resetsAt: 1e20 }] }
+  const ui = await mount(t, route => route === 'status' ? status : { ok: true, mode: 'inherit' })
+  const quota = () => ui.text(ui.find('data-section', 'quota'))
+  assert.match(quota(), /ChatGPT Pro周额度0%重置时间未知/)
+  assert.equal(ui.find('data-quota-windows', 1).props.style.gridTemplateColumns, 'minmax(0, 1fr)')
+  assert.doesNotMatch(quota(), /五小时|5 小时|NaN/)
+  status = { ok: true, planType: 'plus', windows: [{ minutes: 300, remaining: 93 }, { minutes: 10080, remaining: 40 }] }
+  await ui.click(ui.button('刷新'))
+  assert.match(quota(), /ChatGPT Plus五小时额度93%.*周额度40%/)
+  assert.doesNotMatch(quota(), /ChatGPT Pro/)
+  status = { ok: true, planType: 'pro', windows: [] }
+  await ui.click(ui.button('刷新'))
+  assert.match(quota(), /ChatGPT Pro.*暂时读不到订阅额度/)
+  assert.doesNotMatch(quota(), /五小时|周额度|%/)
+})
+
+test('ACP settings use independent collapsed sections, quota cards, four diagnostic details and model effort badges', async t => {
+  const status = { ok: true, modelDetails: [{ id: 'm-1', name: 'Test', efforts: ['low', 'high'], defaultEffort: 'high' }],
+    windows: [{ minutes: 300, remaining: 87 }, { minutes: 10080, remaining: 0 }] }
+  const report = { ok: true, summary: '4 层通过', at: Date.now(), layers: ['代理','额度','登录','进程'].map(label =>
+    ({ label, detail: label + '正常', status: 'ok' })) }
+  const ui = await mount(t, (route, body) => route === 'status' ? status : {
+    ok: true, mode: 'inherit', nodes: [], history: [{ at: Date.now(), ok: true, summary: '历史记录' }],
+    ...(body.action === 'diagnose' ? { status, report } : {}),
+  })
+  assert.deepEqual(ui.all().filter(n => n.props['data-open'] === 'false').map(n => n.props['data-collapsible']),
+    ['logs', 'clash', 'models', 'connection'])
+  assert.match(ui.text(), /五小时额度87%.*周额度0%/)
+  assert.doesNotMatch(ui.text(), /历史记录|m-1|凭证/)
+  await ui.click(ui.button('立即诊断'))
+  assert.match(ui.text(), /4 层通过.*代理正常.*额度正常.*登录正常.*进程正常/)
+  await ui.click(ui.find('data-toggle', 'diagnosis-details'))
+  assert.doesNotMatch(ui.text(), /代理正常/)
+  for (const id of ['logs','models','connection']) await ui.expand(id)
+  assert.match(ui.text(), /历史记录.*m-1.*LowHigh.*凭证/)
+  assert.ok(ui.find('title', '上游默认思考强度（high）'))
+  assert.equal(ui.find('data-collapsible', 'clash').props['data-open'], 'false')
+})
+
+test('switching nodes remains available during a slow quota read, ignoring late responses on the old route', async t => {
+  let finishOld, active = 'A'
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') {
+      if (active === 'A') return new Promise(resolve => { finishOld = resolve })
+      return { ok: true, planType: 'prolite', windows: [{ remaining: 73, minutes: 10080 }] }
+    }
+    if (body.action === 'select') active = body.node
+    return { ok: true, mode: 'clash_isolated', nodes: ['A','B'].map(name => ({ name, active: name === active })) }
+  })
+  await ui.expand('clash')
+  const rows = () => ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+  await ui.click(ui.button('切换', rows()[1]))
+  assert.deepEqual(ui.actions.at(-1), { action: 'select', node: 'B' })
+  assert.match(ui.text(rows()[1]), /B当前/)
+  finishOld({ ok: true, planType: 'plus', windows: [{ minutes: 300, remaining: 1 }] })
+  await ui.flush()
+  assert.match(ui.text(), /Pro周额度73%/)
+  assert.doesNotMatch(ui.text(), /Plus|五小时/)
+})
+
+test('network remains usable offline, retries a missing read route and never repeats failed switches', async t => {
+  let reads = 0
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: false, error: 'offline' }
+    if (body.action === 'select' || (body.action === 'read' && !reads++)) return new Response('not found', { status: 404 })
+    return { ok: true, mode: 'clash_isolated', nodes: [
+      { name: 'A', active: true, type: 'Vless' }, { name: 'B', delay: 80 }, { name: 'C', disabled: true },
+    ], notice: '已保存' }
+  })
+  await ui.expand('clash')
+  assert.equal(reads, 2)
+  const rows = () => ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+  assert.match(ui.text(rows()[0]), /A当前Vless/)
+  assert.equal(ui.button('切换', rows()[0]).props.disabled, true)
+  assert.equal(ui.button('切换', rows()[2]).props.disabled, true)
+  await ui.click(ui.find('aria-label', '测速 B'))
+  assert.deepEqual(ui.actions.at(-1), { action: 'measure', node: 'B' })
+  await ui.click(ui.find('title', '置顶', rows()[1]))
+  assert.deepEqual(ui.actions.at(-1), { action: 'priority', order: ['B','A','C'], disabled: ['C'] })
+  ui.find('aria-label', '首响应超时').props.onChange({ target: { value: '60' } })
+  await ui.flush()
+  assert.deepEqual(ui.actions.at(-1), { action: 'policy', firstTimeout: 60000 })
+  await ui.click(ui.button('切换', rows()[1]))
+  assert.deepEqual(ui.actions.slice(-2), [{ action: 'select', node: 'B' }, { action: 'read' }])
+  assert.match(ui.text(), /A当前.*尚未加载 ChatGPT/)
+  assert.doesNotMatch(ui.text(), /Unexpected token/)
+  await ui.click(ui.find('data-proxy-mode', 'custom'))
+  assert.equal(ui.find('data-input', 'custom-proxy-url').props.type, 'password')
+  assert.ok(ui.button('测试连通'))
+  await ui.click(ui.find('data-proxy-mode', 'clash_isolated'))
+  const fallback = ui.all().find(n => n.type === 'label' && ui.text(n).includes('严格独享'))
+  ui.find('type', 'checkbox', fallback).props.onChange({ target: { checked: false } })
+  await ui.flush()
+  assert.deepEqual(ui.actions.at(-1), { action: 'save', mode: 'clash_isolated', allowSharedFallback: false })
+})

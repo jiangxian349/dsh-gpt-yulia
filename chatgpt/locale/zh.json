@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ChatGPT (Yulia)",
+    "description": "通过已登录 ChatGPT 的 Codex 接入 GPT 模型，支持流式对话、DSH 工具、图片、思考强度和订阅额度。"
+  }
+}
