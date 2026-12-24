@@ -42,6 +42,9 @@ test('client registers separate slots, displays the badge only for ChatGPT and c
   assert.equal(view.type().children[0], 'Pro · 周额度 87%')
   assert.match(view.type().props.title, /ChatGPT Pro\n周额度剩余 87%/)
   view.type().props.onClick({ stopPropagation() {} })
+  assert.equal(view.type().children[0], 'Pro · 周额度 87%')
+  assert.equal(view.type().props.disabled, true)
+  assert.match(view.type().props.title, /正在刷新/)
   assert.equal(posted.force, true)
   assert.ok(polling)
   dispose()
@@ -331,6 +334,7 @@ test('a slow login exposes the first enabled alternative and a single click supe
   assert.equal(ui.button('切换到 B'), undefined)
   clock.fire(3000)
   await ui.flush()
+  assert.match(ui.text(), /最多等待 25 秒/)
   await ui.click(ui.button('切换到 B'))
   assert.ok(old.aborted)
   assert.deepEqual(ui.actions.filter(a => a.action === 'select'), [{ action: 'select', node: 'B' }])
@@ -539,4 +543,288 @@ test('the active DSH compression policy filters presets and warns without rewrit
   await second.expand('context')
   assert.equal(second.find('aria-label', '上下文窗口').props.value, '64000')
   assert.doesNotMatch(second.text(), /不足以满足/)
+})
+
+test('quick switch reports progress and failure in place, then offers the next eligible node', async t => {
+  let rejectSwitch, active = 'A', verify
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return active === 'A' ? { ok: false, error: '连接检查超时', retryRoute: true }
+      : new Promise(resolve => { verify = resolve })
+    if (body.action === 'select') {
+      if (body.node === 'B') return new Promise(resolve => { rejectSwitch = resolve })
+      active = body.node
+    }
+    return { ok: true, mode: 'clash_isolated', nodes: ['A','B','C','D'].map(name =>
+      ({ name, active: name === active, disabled: name === 'C' })) }
+  }, panelClock())
+  const top = () => ui.text(ui.find('data-section', 'diagnosis'))
+  const pick = ui.button('切换到 B')
+  pick.props.onClick()
+  pick.props.onClick()
+  await ui.flush()
+  assert.match(top(), /正在切换到 B/)
+  assert.equal(ui.actions.filter(a => a.action === 'select').length, 1)
+  rejectSwitch({ ok: false, error: '独享节点切换失败。' })
+  await ui.flush()
+  assert.equal(ui.find('data-collapsible', 'clash').props['data-open'], 'false')
+  assert.match(top(), /未切换到 B.*当前节点.*A/)
+  assert.ok(ui.find('role', 'alert', ui.find('data-section', 'diagnosis')))
+  await ui.click(ui.button('切换到 D'))
+  assert.match(top(), /已切换到 D.*正在验证/)
+  verify({ ok: true, models: ['M'], windows: [{ minutes: 10080, remaining: 79 }] })
+  await ui.flush()
+  assert.match(top(), /已切换到 D.*已验证/)
+  assert.doesNotMatch(top(), /未切换到 B|超时|正在验证/)
+  assert.deepEqual(ui.actions.filter(a => a.action === 'select').map(a => a.node), ['B', 'D'])
+})
+
+test('a switch without a confirmed readback never claims the previous node is active', async t => {
+  let reads = 0
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: false, error: '超时', retryRoute: true }
+    if (body.action === 'select') return { ok: false, error: '暂时无法切换' }
+    if (reads++) return { ok: false, error: '读取失败' }
+    return { ok: true, mode: 'clash_isolated', nodes: [{ name: 'A', active: true }, { name: 'B' }] }
+  })
+  await ui.click(ui.button('切换到 B'))
+  const notice = ui.text(ui.find('data-section', 'diagnosis'))
+  assert.match(notice, /暂时无法切换/)
+  assert.doesNotMatch(notice, /当前节点.*A|仍在使用 A|已切换到 B/)
+  await ui.expand('clash')
+  const rows = ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+  assert.ok(rows.every(row => !ui.text(row).includes('当前')))
+  assert.match(ui.text(), /线路待确认/)
+})
+
+test('a failed status refresh cannot look fresh, show zero models or repeat the same error', async t => {
+  let fail = false
+  const ui = await mount(t, route => route === 'network' ? { ok: true, mode: 'inherit' } : fail
+    ? { ok: false, error: '连接检查超时', retryRoute: true }
+    : { ok: true, models: ['M'], planType: 'pro', windows: [{ minutes: 10080, remaining: 78 }] })
+  fail = true
+  await ui.click(ui.button('刷新'))
+  assert.equal(ui.text().split('连接检查超时').length, 2)
+  assert.doesNotMatch(ui.text(), /刚刚更新|0 个模型|78%/)
+  assert.match(ui.text(), /上次成功/)
+  assert.match(ui.text(ui.find('data-collapsible', 'models')), /尚未读取|未能读取/)
+})
+
+test('quota-only failures are explained once and a past diagnosis does not override a recovered status', async t => {
+  let recovered = false
+  const report = { ok: false, at: Date.now() - 60000, summary: 'ChatGPT 额度接口需要检查，请展开诊断详情。', layers: [] }
+  const ui = await mount(t, route => route === 'network' ? { ok: true, mode: 'inherit', report }
+    : { ok: true, models: ['M'], planType: 'pro', windows: recovered ? [{ minutes: 10080, remaining: 0 }] : [],
+      warning: recovered ? '' : '暂时无法获取订阅额度。' })
+  const quota = () => ui.text(ui.find('data-section', 'quota'))
+  assert.match(quota(), /仍可尝试发送消息/)
+  assert.doesNotMatch(quota(), /0%/)
+  recovered = true
+  await ui.click(ui.button('重试读取'))
+  assert.match(quota(), /周额度0%/)
+  assert.doesNotMatch(ui.text(), /额度接口需要检查|仍可尝试发送消息/)
+  assert.ok(ui.button('上次诊断 ▾'))
+})
+
+test('latency and default order are previews until explicitly applied, with no switch or hidden edits', async t => {
+  let nodePriority = ['C','A','B','D']
+  const nodes = [{ name: 'A', active: true, delay: 97 }, { name: 'B', delay: 60 },
+    { name: 'C', failed: true }, { name: 'D', disabled: true }]
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: false, retryRoute: true, error: '超时' }
+    if (body.action === 'priority') nodePriority = body.order
+    return { ok: true, mode: 'clash_isolated', nodePriority, nodes }
+  })
+  await ui.expand('clash')
+  const rows = () => ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+  const names = () => rows().map(n => ui.find('type', 'checkbox', n).props['aria-label'].split(' ').pop())
+  assert.deepEqual(names(), ['C','A','B','D'])
+  await ui.click(ui.button('按延迟查看'))
+  assert.deepEqual(names(), ['B','A','C','D'])
+  assert.match(ui.text(), /预览.*未修改/)
+  assert.ok(ui.button('切换到 C'))
+  assert.ok(rows().every(row => !row.props.draggable))
+  assert.equal(ui.find('aria-label', '自动切换 B').props.disabled, true)
+  assert.ok(!ui.find('title', '置顶'))
+  await ui.click(ui.button('取消预览'))
+  assert.deepEqual(names(), ['C','A','B','D'])
+  assert.ok(rows().every(row => row.props.draggable))
+  await ui.click(ui.button('默认顺序'))
+  assert.deepEqual(names(), ['A','B','C','D'])
+  assert.deepEqual(ui.actions, [{ action: 'read' }])
+  await ui.click(ui.button('按延迟查看'))
+  const apply = ui.button('应用为切换顺序')
+  apply.props.onClick()
+  apply.props.onClick()
+  await ui.flush()
+  assert.deepEqual(ui.actions.slice(1), [{ action: 'priority', order: ['B','A','C','D'], disabled: ['D'] }])
+  assert.ok(!ui.button('取消预览'))
+  assert.ok(ui.button('切换到 B'))
+  assert.match(ui.text(rows()[1]), /A当前/)
+  assert.match(ui.text(), /已保存/)
+  await ui.click(ui.button('按延迟查看'))
+  assert.equal(ui.button('应用为切换顺序').props.disabled, true)
+  assert.match(ui.text(), /与当前顺序一致/)
+})
+
+test('a filtered or failed priority preview is not silently saved or discarded', async t => {
+  let accepted = false
+  const nodes = Array.from({ length: 12 }, (_, i) => ({ name: 'N' + i, active: !i, delay: 100 - i }))
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: true }
+    if (body.action === 'priority' && !accepted) return { ok: false, error: '暂时无法保存' }
+    return { ok: true, mode: 'clash_isolated', nodes, nodePriority: body.order }
+  })
+  await ui.expand('clash')
+  ui.find('data-input', 'node-search').props.onChange({ target: { value: 'N7' } })
+  await ui.flush()
+  await ui.click(ui.button('按延迟查看'))
+  assert.equal(ui.button('应用为切换顺序').props.disabled, true)
+  assert.match(ui.text(), /清空搜索/)
+  await ui.click(ui.button('清空'))
+  await ui.click(ui.button('应用为切换顺序'))
+  assert.ok(ui.button('取消预览'))
+  assert.equal(ui.text().split('暂时无法保存').length, 2)
+  assert.deepEqual(ui.actions.map(a => a.action), ['read','priority','read'])
+  accepted = true
+  await ui.click(ui.button('应用为切换顺序'))
+  assert.deepEqual(ui.actions.at(-1).order, nodes.map(n => n.name).reverse())
+  assert.doesNotMatch(ui.text(), /暂时无法保存|取消预览/)
+})
+
+test('collapsed context distinguishes the saved target and available window, and drafts can be discarded locally', async t => {
+  const ui = await mount(t, route => route === 'status' ? { ok: true } : {
+    ok: true, mode: 'inherit', contextSettings: { mode: 'manual', model: 'model-B',
+      contextWindow: 512000, advertised: 380000, maximum: 380000, catalogMaximum: 828400 },
+  })
+  const section = () => ui.find('data-collapsible', 'context')
+  assert.match(ui.text(section()), /手动 512K.*可用 380,000 token/)
+  await ui.expand('context')
+  assert.match(ui.text(section()), /全部模型最高.*828,400/)
+  const pick = () => ui.find('aria-label', '上下文窗口')
+  pick().props.onChange({ target: { value: '200000' } })
+  await ui.flush()
+  await ui.click(ui.find('aria-expanded', 'true', section()))
+  assert.match(ui.text(section()), /未保存.*512K.*380,000/)
+  await ui.expand('context')
+  assert.equal(pick().props.value, '200000')
+  await ui.click(ui.button('撤销修改'))
+  assert.equal(pick().props.value, '512000')
+  assert.doesNotMatch(ui.text(section()), /未保存|撤销修改/)
+  assert.deepEqual(ui.actions, [{ action: 'read' }])
+})
+
+test('manual dragging saves the visible order once and ignores unrelated dropped text', async t => {
+  const nodes = [{ name: 'A', active: true }, { name: 'B' }, { name: 'C', disabled: true }]
+  const ui = await mount(t, (route, body) => route === 'status' ? { ok: true }
+    : { ok: true, mode: 'clash_isolated', nodes, nodePriority: body.order })
+  await ui.expand('clash')
+  const rows = () => ui.all().filter(n => n.props.className === 'dsh-gpt-node-row')
+  rows()[1].props.onDrop({ dataTransfer: { getData: () => '' } })
+  await ui.flush()
+  assert.deepEqual(ui.actions, [{ action: 'read' }])
+  rows()[1].props.onDragStart({})
+  await ui.flush()
+  rows()[0].props.onDrop({})
+  await ui.flush()
+  assert.deepEqual(ui.actions.slice(1), [{ action: 'priority', order: ['B','A','C'], disabled: ['C'] }])
+  assert.equal(rows()[0].props['data-dragging'], undefined)
+  assert.match(ui.text(rows()[0]), /#1B/)
+})
+
+test('the model list identifies the selected DSH model and labels the default effort as read-only', async t => {
+  let current = { provider: 'chatgpt-yulia', model: 'm-2' }
+  const store = { getSnapshot: () => ({ current }), subscribe: () => () => {} }
+  const host = { useSessions: () => 'session', directories: { directoryFor: () => ({ store }) } }
+  const ui = await mount(t, route => route === 'network' ? { ok: true } : {
+    ok: true, modelDetails: [{ id: 'm-1', name: 'Alpha' },
+      { id: 'm-2', name: 'Beta', efforts: ['low','high'], defaultEffort: 'high' }],
+  }, {}, host)
+  const models = () => ui.text(ui.find('data-collapsible', 'models'))
+  assert.match(models(), /2 个模型.*当前.*Beta/)
+  await ui.expand('models')
+  assert.equal(ui.text(ui.find('data-current-model', 'm-2')), '当前')
+  assert.match(models(), /模型菜单.*High · 默认/)
+  current = { provider: 'other', model: 'm-2' }
+  await ui.flush()
+  assert.doesNotMatch(models(), /当前/)
+  assert.equal(ui.find('data-current-model', 'm-2'), undefined)
+})
+
+test('the quota card gives the exact local reset time and asks for a refresh when overdue', async t => {
+  let resetsAt = Math.floor(Date.now() / 1000) + 7200
+  const ui = await mount(t, route => route === 'network' ? { ok: true, mode: 'inherit' }
+    : { ok: true, planType: 'pro', windows: [{ minutes: 10080, remaining: 0, resetsAt }] })
+  const detail = () => ui.text(ui.find('data-section', 'quota'))
+  const exact = new Date(resetsAt * 1000).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
+  assert.ok(detail().includes(exact))
+  assert.match(detail(), /周额度0%.*后重置/)
+  resetsAt -= 10000
+  await ui.click(ui.button('刷新'))
+  assert.match(detail(), /周额度0%已到重置时间，请刷新确认/)
+  assert.doesNotMatch(detail(), /后重置|五小时|100%/)
+})
+
+test('a replacement status check has its own delay and manual refresh retires the old switch result', async t => {
+  let checks = 0, reply, active = 'A'
+  const clock = panelClock()
+  const ok = { ok: true, planType: 'pro', windows: [{ minutes: 10080, remaining: 74 }] }
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') {
+      checks++
+      return checks < 3 ? new Promise(resolve => { reply = resolve }) : ok
+    }
+    if (body.action === 'select') active = body.node
+    return { ok: true, mode: 'clash_isolated', nodes: ['A','B'].map(name => ({ name, active: name === active })) }
+  }, clock)
+  clock.fire(3000)
+  await ui.flush()
+  await ui.click(ui.button('切换到 B'))
+  assert.match(ui.text(), /已切换到 B.*正在验证/)
+  assert.doesNotMatch(ui.text(), /切换到 A|最多等待/)
+  reply(ok)
+  await ui.flush()
+  assert.match(ui.text(), /已切换到 B.*已验证/)
+  await ui.click(ui.button('刷新模型'))
+  assert.doesNotMatch(ui.text(), /已切换到 B|切换到 A|正在验证/)
+  assert.match(ui.text(), /周额度74%/)
+})
+
+test('a new status puts an expanded failed diagnostic back under the previous report', async t => {
+  const report = { at: 100, ok: false, summary: '上次未能读取额度', layers: [
+    { label: '额度', status: 'error', detail: '旧错误详情' },
+  ] }
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: true, planType: 'pro', windows: [{ minutes: 10080, remaining: 55 }] }
+    if (body.action === 'diagnose') return { ok: true, mode: 'inherit', report, status: { ok: true, windows: [] } }
+    return { ok: true, mode: 'inherit', report }
+  })
+  await ui.click(ui.button('立即诊断'))
+  assert.match(ui.text(), /上次未能读取额度.*旧错误详情/)
+  await ui.click(ui.button('重试读取'))
+  assert.match(ui.text(), /周额度55%/)
+  assert.doesNotMatch(ui.text(), /上次未能读取额度|旧错误详情/)
+  await ui.click(ui.button('上次诊断 ▾'))
+  assert.match(ui.text(), /上次诊断.*上次未能读取额度.*旧错误详情/)
+})
+
+test('a timed-out switch with the target active distinguishes the route from the missing acknowledgement', async t => {
+  let active = 'A'
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: false, retryRoute: true, error: '连接超时。' }
+    if (body.action === 'select') {
+      active = body.node
+      return { ok: false, error: '操作等待超时。' }
+    }
+    return { ok: true, mode: 'clash_isolated', route: { activeNode: active, actual: '独享节点' },
+      nodes: ['A','B'].map(name => ({ name, active: name === active })) }
+  })
+  const button = ui.button('切换到 B')
+  assert.equal(button.props.style.whiteSpace, 'normal')
+  await ui.click(button)
+  const top = ui.text(ui.find('data-section', 'diagnosis'))
+  assert.match(top, /已确认当前节点为 B.*保存结果待确认/)
+  assert.doesNotMatch(top, /未切换到 B|未能确认切换到 B|已验证/)
+  assert.deepEqual(ui.actions.map(a => a.action), ['read','select','read'])
 })

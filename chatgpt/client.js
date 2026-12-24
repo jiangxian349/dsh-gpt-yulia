@@ -4,7 +4,8 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
     const listeners = new Set()
-    let snapshot = { busy: false, data: null, error: '', at: 0 }
+    const STATUS_TIMEOUT_MS = 25_000
+    let snapshot = { busy: false, data: null, error: '', at: 0, check: 0, diagnosisAt: null }
     let task
     let statusController
     let timer
@@ -18,7 +19,7 @@ window.__ModuleLoader__.load({
     // a reload. Bound both stages even if the transport ignores AbortSignal.
     async function post(route, body, controller = new window.AbortController()) {
       const { signal } = controller
-      const timeout = route === 'status' ? 25_000 : body.action === 'read' ? 10_000 : 40_000
+      const timeout = route === 'status' ? STATUS_TIMEOUT_MS : body.action === 'read' ? 10_000 : 40_000
       let cancel
       const aborted = new Promise((_, reject) => {
         cancel = () => reject(Object.assign(new Error(route === 'status'
@@ -72,13 +73,15 @@ window.__ModuleLoader__.load({
       if (task && !newRoute) return task
       retireRefresh()
       statusController = new window.AbortController()
-      publish({ busy: true, error: '', retryRoute: false, ...(newRoute ? { data: null } : {}) })
+      publish({ busy: true, error: '', retryRoute: false, diagnosisAt: null, check: snapshot.check + 1,
+        ...(newRoute ? { data: null, at: 0 } : {}) })
       const request = (async () => {
         try {
           const data = await post('status', { force }, statusController)
           if (task === request) publish({ data, error: '', loginRejected: false, at: Date.now() })
         } catch (error) {
           if (task === request) publish({ data: null, error: error.message || '连接失败',
+            ...(error.loginRejected ? { at: 0 } : {}),
             loginRejected: error.loginRejected === true, retryRoute: error.retryRoute })
         } finally {
           if (task === request) {
@@ -128,7 +131,7 @@ window.__ModuleLoader__.load({
     }
 
     function Summary() {
-      const { busy, data, error } = useStatus()
+      const { busy, data, error, loginRejected } = useStatus()
       const buckets = data?.windows || []
       const plan = planLabels.get(data?.planType)
       const title = buckets.map(w => {
@@ -136,13 +139,16 @@ window.__ModuleLoader__.load({
         return period(w.minutes) + '剩余 ' + w.remaining + '%' + (reset ? ' · ' + reset.toLocaleString() + ' 重置' : '')
       }).join('\n')
       const label = buckets.length ? [plan, ...buckets.map(w => period(w.minutes) + ' ' + w.remaining + '%')].filter(Boolean).join(' · ') : ''
+      const displayed = label || (busy ? '刷新中…' : loginRejected ? '请登录 ChatGPT'
+        : error ? 'ChatGPT 连接异常' : '暂无额度信息')
       return h('button', {
-        type: 'button', disabled: busy, 'aria-label': '刷新 ChatGPT 剩余额度',
-        title: (plan ? 'ChatGPT ' + plan + '\n' : '') + (error || title || data?.warning || 'ChatGPT 额度暂不可用') + '\n单击刷新',
+        type: 'button', disabled: busy, 'aria-label': '刷新 ChatGPT 剩余额度（' + displayed + '）',
+        title: (plan ? 'ChatGPT ' + plan + '\n' : '') + (error || title || (busy ? 'ChatGPT 额度' : '额度暂不可用，仍可尝试发送消息。')) +
+          (busy ? '\n正在刷新…' : error ? '\n单击重试 · 设置 → ChatGPT 订阅' : '\n单击刷新'),
         className: 'dsh-gpt-badge', 'data-busy': String(busy),
         onMouseDown: e => e.preventDefault(),
         onClick: e => { e.stopPropagation(); void refresh(true) },
-      }, busy ? '刷新中…' : error ? 'ChatGPT 连接异常' : (label || '暂无额度信息'), h(RefreshIcon, { spinning: busy }))
+      }, displayed, h(RefreshIcon, { spinning: busy }))
     }
 
     function Badge({ directory }) {
@@ -202,13 +208,19 @@ window.__ModuleLoader__.load({
       return '订阅额度'
     }
 
-    function remainingText(iso) {
-      if (!iso) return '重置时间未知'
-      const diff = Date.parse(iso) - Date.now()
-      if (!Number.isFinite(diff)) return iso
+    function resetDescription(date) {
+      if (!date) return '重置时间未知'
+      const diff = date.getTime() - Date.now()
+      if (diff <= 0) return '已到重置时间，请刷新确认'
+      const local = date.toLocaleString('zh-CN', {
+        month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+      })
+      return remainingText(diff) + ' · ' + local
+    }
+
+    function remainingText(diff) {
       if (diff < 60_000) return '即将重置'
       const minutes = Math.round(diff / 60_000)
-      if (minutes < 1) return '即将重置'
       const hours = Math.floor(minutes / 60)
       const days = Math.floor(hours / 24)
       if (days >= 1) {
@@ -325,9 +337,11 @@ window.__ModuleLoader__.load({
       }[obj.kind] ?? { border: 'rgba(128,128,128,0.3)', bg: 'rgba(128,128,128,0.07)', color: 'inherit' }
       return h('div', {
         'data-notice-kind': obj.kind || 'info',
+        role: obj.kind === 'error' ? 'alert' : 'status',
         style: {
-          fontSize: '11px',
+          fontSize: '12px',
           padding: '6px 9px',
+          overflowWrap: 'anywhere',
           borderRadius: '6px',
           border: `1px solid ${palette.border}`,
           background: palette.bg,
@@ -345,12 +359,14 @@ window.__ModuleLoader__.load({
         action ?? null)
     }
 
-    function SaveStatusBadge({ saveState, saveError }) {
-      if (saveState === 'idle') return null
-      return h('span', { 'data-save-state': saveState, style: { fontSize: '11px', whiteSpace: 'nowrap' } },
+    function SaveStatusBadge({ saving, notice }) {
+      if (!saving && !notice) return null
+      const saveState = saving ? 'saving' : notice.kind === 'error' ? 'error' : 'saved'
+      return h('span', { 'data-save-state': saveState, role: saveState === 'error' ? 'alert' : 'status',
+        style: { fontSize: '11px', minWidth: 0, overflowWrap: 'anywhere' } },
         saveState === 'saving' && h('span', { style: { opacity: 0.65 } }, '保存中…'),
         saveState === 'saved' && h('span', { style: { color: COLOR_OK } }, '已保存'),
-        saveState === 'error' && h('span', { style: { color: COLOR_ERR }, title: saveError || undefined }, saveError || '保存失败'))
+        saveState === 'error' && h('span', { style: { color: COLOR_ERR } }, notice.text || '保存失败'))
     }
 
     function StatusDot({ color, size = 8 }) {
@@ -393,7 +409,8 @@ window.__ModuleLoader__.load({
           },
         }, percent(bucket.remaining)),
         h(Meter, { fraction: bucket.remaining }),
-        h('div', { style: { fontSize: '11px', opacity: 0.6, marginTop: '7px' } }, remainingText(bucket.resetTime)),
+        h('div', { style: { fontSize: '11px', opacity: 0.72, marginTop: '7px' } },
+          resetDescription(bucket.resetTime)),
       )
     }
 
@@ -488,8 +505,9 @@ window.__ModuleLoader__.load({
     function TopDiagnosisSection({ doc, doctorLoadError, onReloadDoctor }) {
       const report = doc.report
       const layers = (report?.layers || []).map(layer => [layer.label, layer])
-      const statusTone = doc.latestIssue ? COLOR_ERR : report ? (report.ok ? COLOR_OK : COLOR_WARN) : doc.tone
-      const summaryText = doc.latestIssue || report?.summary || doc.summary
+      const showReport = report && !doc.previousReport
+      const statusTone = showReport ? (report.ok ? COLOR_OK : COLOR_WARN) : doc.tone
+      const summaryText = showReport ? report.summary : doc.summary
       return h('div', { 'data-section': 'diagnosis' },
         h(SectionTitle, {
           marginTop: '14px',
@@ -521,7 +539,7 @@ window.__ModuleLoader__.load({
               h(StatusDot, { color: statusTone, size: 8 }),
               h('span', { style: { fontSize: '12px', opacity: 0.9, lineHeight: 1.45, minWidth: 0, overflowWrap: 'anywhere' } }, summaryText)),
             report && h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 } },
-              h('span', { style: { fontSize: '11px', opacity: 0.52 } }, shortTime(report.at)),
+              h('span', { style: { fontSize: '11px', opacity: 0.65 } }, shortTime(report.at)),
               h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
@@ -529,7 +547,7 @@ window.__ModuleLoader__.load({
                 'aria-expanded': doc.detailsOpen ? 'true' : 'false',
                 onClick: () => doc.setDetailsOpen((v) => !v),
                 style: miniBtnStyle(false),
-              }, doc.detailsOpen ? '收起详情 ▴' : doc.latestIssue ? '上次诊断 ▾' : '诊断详情 ▾'))),
+              }, doc.detailsOpen ? '收起详情 ▴' : doc.previousReport ? '上次诊断 ▾' : '诊断详情 ▾'))),
 
           doctorLoadError && h(NoticeBox, {
             notice: { kind: 'warn', text: `读取诊断与代理状态失败：${doctorLoadError}` },
@@ -542,12 +560,12 @@ window.__ModuleLoader__.load({
           }),
 
           h(NoticeBox, { notice: doc.doctorNotice }),
-          doc.alternate && h(NoticeBox, {
-            notice: { kind: 'warn', text: '当前线路响应较慢，可以直接换线。' },
-            action: h('button', {
+          (doc.switchNotice || doc.alternate) && h(NoticeBox, {
+            notice: doc.switchNotice || { kind: 'warn', text: '当前线路响应较慢，可以直接换线。' },
+            action: doc.alternate && h('button', {
               type: 'button', className: 'dsh-gpt-btn', disabled: doc.networkBusy,
               onClick: () => doc.handleSelectNode(doc.alternate),
-              style: { ...miniBtnStyle(doc.networkBusy), maxWidth: '100%', overflowWrap: 'anywhere' },
+              style: { ...miniBtnStyle(doc.networkBusy), maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' },
             }, '切换到 ' + doc.alternate),
           }),
 
@@ -559,6 +577,7 @@ window.__ModuleLoader__.load({
               display: 'grid', gap: '6px',
             },
           },
+            doc.previousReport && h('div', { style: { opacity: 0.72, fontSize: '12px' } }, '上次诊断 · ' + report.summary),
             layers.map(([key, layer]) => h('div', {
               key,
               style: {
@@ -623,12 +642,17 @@ window.__ModuleLoader__.load({
           presetStallOptions[presetStallOptions.length - 1],
         ]
 
-      const hasLatencyData = Object.keys(doc.delayMap).length > 0
-        || (clash.nodes ?? []).some((n) => typeof n.delay === 'number' && n.delay > 0)
+      const hasLatencyData = clash.nodes.some(n => !n.disabled && !n.failed && n.delay > 0)
       const showSearch = doc.nodeOrder.length > 10
       const searchQuery = String(showSearch ? doc.nodeSearch : '').trim().toLowerCase()
+      const preview = doc.orderView
+      const changed = doc.viewOrder.some((name, i) => doc.nodeOrder[i] !== name)
+      const applyDisabled = proxyLocked || !!searchQuery || !!doc.loadError || !changed
+      const previewTip = doc.loadError ? '请先刷新节点确认当前顺序。'
+        : searchQuery ? '清空搜索后可应用完整顺序。'
+        : !changed ? '与当前顺序一致。' : '未修改自动切换顺序。'
       let rankCounter = 0
-      const annotatedNodes = doc.nodeOrder.map((name, origIdx) => {
+      const annotatedNodes = doc.viewOrder.map((name, origIdx) => {
         const enabled = !doc.disabledSet.has(name)
         if (enabled) rankCounter += 1
         return { name, origIdx, enabled, rank: enabled ? rankCounter : null }
@@ -745,7 +769,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'grid', gap: '8px' } },
           h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
             h('span', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.75 } }, '自动修复策略'),
-            h(SaveStatusBadge, { saveState: doc.saveState, saveError: doc.saveError })),
+            h(SaveStatusBadge, doc.policyStatus)),
           h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '12px' } },
             h('div', { style: { minWidth: 0 } },
               h('div', { style: { fontWeight: 500 } }, '消息无响应或报错时自动诊断修复'),
@@ -823,7 +847,7 @@ window.__ModuleLoader__.load({
                 },
               }, '当前借用共享 Clash')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-              h(SaveStatusBadge, { saveState: doc.saveState, saveError: doc.saveError }),
+              h(SaveStatusBadge, doc.priorityStatus),
               doc.proxyMode === 'clash_isolated' && h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
@@ -842,18 +866,19 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'dsh-gpt-btn',
                 'data-action': 'sort-nodes-delay',
-                disabled: !hasLatencyData || doc.testingNodes || doc.reloadingNodes,
-                title: hasLatencyData ? '按延迟从低到高排序' : '请先点击「ChatGPT 测速」获取延迟',
-                onClick: doc.sortNodesByDelay,
-                style: miniBtnStyle(!hasLatencyData || doc.testingNodes || doc.reloadingNodes),
-              }, '按延迟排序'),
+                'aria-pressed': preview === 'delay', disabled: !hasLatencyData || proxyLocked,
+                title: hasLatencyData ? '预览延迟从低到高的顺序，不会自动保存' : '请先点击「ChatGPT 测速」获取延迟',
+                onClick: () => doc.previewOrder('delay'),
+                style: miniBtnStyle(!hasLatencyData || proxyLocked),
+              }, '按延迟查看'),
               clash.available && h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
-                disabled: doc.reloadingNodes,
-                onClick: doc.resetDefaultOrder,
-                style: miniBtnStyle(doc.reloadingNodes),
-              }, '默认排序'),
+                'aria-pressed': preview === 'default', disabled: proxyLocked,
+                title: '预览订阅中的默认顺序，不会自动保存',
+                onClick: () => doc.previewOrder('default'),
+                style: miniBtnStyle(proxyLocked),
+              }, '默认顺序'),
               h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
@@ -885,6 +910,16 @@ window.__ModuleLoader__.load({
               style: miniBtnStyle(false),
             }, '清空')),
 
+          clash.available && preview && h(NoticeBox, {
+            notice: (preview === 'delay' ? '延迟预览' : '默认顺序预览') + ' · ' + previewTip,
+            style: { marginBottom: '8px' },
+            action: h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+              h('button', { type: 'button', className: 'dsh-gpt-btn', disabled: proxyLocked,
+                onClick: () => doc.previewOrder(''), style: miniBtnStyle(proxyLocked) }, '取消预览'),
+              h('button', { type: 'button', className: 'dsh-gpt-btn', disabled: applyDisabled,
+                onClick: doc.applyOrder, style: miniBtnStyle(applyDisabled) }, '应用为切换顺序')),
+          }),
+
           !clash.available
             ? h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
               clash.error || '未读到独享节点，请先诊断连接或同步本机 Clash 节点。')
@@ -901,8 +936,8 @@ window.__ModuleLoader__.load({
                   : visibleNodes.map(({ name, origIdx, enabled, rank }) => {
                     const meta = doc.nodeMetaByName.get(name) ?? {}
                     const isActive = clash.activeNode === name
-                    const isDragging = doc.dragIndex === origIdx
-                    const isDragOver = doc.dragOverIndex === origIdx && doc.dragIndex !== origIdx
+                    const isDragging = doc.dragName === name
+                    const isDragOver = doc.dragOverIndex === origIdx && !isDragging
                     const tested = doc.delayMap[name]
                     const delayVal = tested ? tested.delayMs : (meta.delay || 0)
                     const delayOk = tested ? tested.ok : (meta.delay > 0 ? true : undefined)
@@ -910,7 +945,7 @@ window.__ModuleLoader__.load({
                       ? (tested.ok ? `${tested.delayMs}ms` : '不可达')
                       : (meta.delay > 0 ? `${meta.delay}ms` : '—')
                     const delayTooltip = '单击测试该节点到 ChatGPT 的延迟'
-                    const canDrag = !searchQuery && !proxyLocked
+                    const canDrag = !preview && !searchQuery && !proxyLocked
 
                     return h('div', {
                       key: name,
@@ -919,12 +954,13 @@ window.__ModuleLoader__.load({
                       draggable: canDrag,
                       onDragStart: canDrag ? (e) => {
                         try {
-                          e.dataTransfer?.setData?.('text/plain', String(origIdx))
+                          e.dataTransfer?.setData?.('text/plain', name)
                           if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
                         } catch {}
-                        doc.setDragIndex(origIdx)
+                        doc.setDragName(name)
                       } : undefined,
                       onDragOver: canDrag ? (e) => {
+                        if (doc.dragName === null) return
                         e.preventDefault?.()
                         if (doc.dragOverIndex !== origIdx) doc.setDragOverIndex(origIdx)
                       } : undefined,
@@ -934,16 +970,13 @@ window.__ModuleLoader__.load({
                       } : undefined,
                       onDrop: canDrag ? (e) => {
                         e.preventDefault?.()
-                        let fromIdx = doc.dragIndex
-                        if (fromIdx === null) {
-                          const parsed = Number(e.dataTransfer?.getData?.('text/plain'))
-                          if (Number.isInteger(parsed)) fromIdx = parsed
-                        }
-                        if (fromIdx !== null && fromIdx !== origIdx) doc.moveItem(fromIdx, origIdx)
-                        doc.setDragIndex(null)
+                        // A drop from another window must never reorder the list.
+                        const fromIdx = doc.nodeOrder.indexOf(doc.dragName)
+                        if (fromIdx >= 0 && fromIdx !== origIdx) doc.moveItem(fromIdx, origIdx)
+                        doc.setDragName(null)
                         doc.setDragOverIndex(null)
                       } : undefined,
-                      onDragEnd: canDrag ? () => { doc.setDragIndex(null); doc.setDragOverIndex(null) } : undefined,
+                      onDragEnd: () => { doc.setDragName(null); doc.setDragOverIndex(null) },
                       style: {
                         display: 'grid',
                         gridTemplateColumns: '16px 28px 18px minmax(0, 1fr) auto auto',
@@ -968,7 +1001,7 @@ window.__ModuleLoader__.load({
                         transition: 'border-color 120ms ease, background-color 120ms ease, opacity 120ms ease',
                       },
                     },
-                      h('span', { title: canDrag ? '拖动调整优先级' : '清空搜索词后可拖动排序', style: { fontSize: '12px', opacity: canDrag ? 0.45 : 0.2, userSelect: 'none' } }, '⋮⋮'),
+                      h('span', { title: preview ? '退出预览后可拖动排序' : searchQuery ? '清空搜索词后可拖动排序' : '拖动调整优先级', style: { fontSize: '12px', opacity: canDrag ? 0.45 : 0.2, userSelect: 'none' } }, '⋮⋮'),
                       h('span', {
                         style: {
                           fontSize: '11px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
@@ -978,7 +1011,7 @@ window.__ModuleLoader__.load({
                       h('input', {
                         type: 'checkbox',
                         checked: enabled,
-                        disabled: isActive || proxyLocked, 'aria-label': '自动切换 ' + name,
+                        disabled: !!preview || isActive || proxyLocked, 'aria-label': '自动切换 ' + name,
                         title: enabled ? '参与自动故障切换' : '已排除（不参与自动切换）',
                         onChange: () => doc.toggleNodeEnabled(name),
                         style: { cursor: 'pointer', margin: 0 },
@@ -1008,9 +1041,9 @@ window.__ModuleLoader__.load({
                         },
                       }, delayText),
                       h('div', { className: 'dsh-gpt-node-actions', style: { display: 'flex', alignItems: 'center', gap: '4px' } },
-                        h('button', { type: 'button', className: 'dsh-gpt-btn', title: '上移', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, origIdx - 1), style: miniBtnStyle(origIdx === 0) }, '↑'),
-                        h('button', { type: 'button', className: 'dsh-gpt-btn', title: '下移', disabled: origIdx === doc.nodeOrder.length - 1, onClick: () => doc.moveItem(origIdx, origIdx + 1), style: miniBtnStyle(origIdx === doc.nodeOrder.length - 1) }, '↓'),
-                        h('button', { type: 'button', className: 'dsh-gpt-btn', title: '置顶', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, 0), style: miniBtnStyle(origIdx === 0) }, '顶'),
+                        !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '上移', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, origIdx - 1), style: miniBtnStyle(origIdx === 0) }, '↑'),
+                        !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '下移', disabled: origIdx === doc.nodeOrder.length - 1, onClick: () => doc.moveItem(origIdx, origIdx + 1), style: miniBtnStyle(origIdx === doc.nodeOrder.length - 1) }, '↓'),
+                        !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '置顶', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, 0), style: miniBtnStyle(origIdx === 0) }, '顶'),
                         h('button', {
                           type: 'button',
                           className: 'dsh-gpt-btn',
@@ -1019,10 +1052,10 @@ window.__ModuleLoader__.load({
                           style: { ...miniBtnStyle(isActive || !enabled || proxyLocked), minWidth: '42px', textAlign: 'center' },
                         }, doc.switchingNode === name ? '…' : '切换')))
                   })),
-              h('div', { style: { fontSize: '11px', opacity: 0.52, marginTop: '6px' } },
+              !preview && h('div', { style: { fontSize: '11px', opacity: 0.62, marginTop: '6px' } },
                 searchQuery
-                  ? '筛选状态下可使用 ↑/↓/顶 或切换节点；清空搜索框即可拖动排序。'
-                  : '拖动条目或点 ↑/↓/顶 调整重试顺序，取消勾选则跳过该节点。')),
+                  ? '清空搜索后可拖动排序。↑/↓/顶 按完整列表调整并自动保存。'
+                  : '拖动或点 ↑/↓/顶 调整顺序，取消勾选可跳过节点。这些修改会自动保存。')),
           doc.clashNotice && h(NoticeBox, { notice: doc.clashNotice, style: { marginTop: '8px' } })))
     }
 
@@ -1063,6 +1096,7 @@ window.__ModuleLoader__.load({
         (!Number.isSafeInteger(value) || value < 1 || value > limit)
       const locked = !saved || doc.networkBusy
       const unchanged = choice === 'ceiling' || (mode !== 'ceiling' && contextWindow === value)
+      const dirty = !!draft && !unchanged
       const disabled = locked || invalid || unchanged
       const edit = patch => { doc.clearContextNotice(); setDraft({ choice, text, ...patch }) }
       const save = async target => {
@@ -1070,8 +1104,13 @@ window.__ModuleLoader__.load({
       }
       const controlStyle = { fontSize: '12px', padding: '5px 8px', borderRadius: '6px', minWidth: 0 }
       const label = mode === 'ceiling' ? '旧版上限' : mode === 'manual' ? '手动' : '自动'
-      const summary = !saved ? '读取设置' : !advertised ? '等待模型信息'
-        : label + ' · ' + (source === 'estimate' ? '预估 ' : '') + formatTokens(advertised)
+      // The collapsed row always refers to saved settings, not a pending edit.
+      const showTarget = mode === 'manual' && contextWindow && contextWindow !== advertised
+      const target = showTarget ? ' ' + (contextWindow % 1000 === 0 ? contextWindow / 1000 + 'K' : formatTokens(contextWindow)) : ''
+      const prefix = (source === 'estimate' ? '预估' : '') + (showTarget ? '可用' : '')
+      const available = !advertised ? '等待模型信息' : [prefix, formatTokens(advertised)].filter(Boolean).join(' ')
+      const summary = !saved ? doc.loadError ? '读取失败' : '读取设置'
+        : (dirty ? '未保存 · 当前' : '') + label + target + ' · ' + available
       let tip = ''
       if (invalid) tip = '请输入 1 至 ' + limit.toLocaleString('en-US') + ' 之间的整数，可使用 K 或 M。'
       else if ((value || advertised) && !fits(Math.min(value ?? advertised, maximum ?? limit))) {
@@ -1083,7 +1122,7 @@ window.__ModuleLoader__.load({
       else if (mode === 'manual' && unchanged && measured && measured < contextWindow) {
         tip = 'Codex 回报的可用窗口小于设定值，已按实际窗口调整。'
       }
-      return h(CollapsibleSection, { id: 'context', title: '上下文窗口', summary },
+      return h(CollapsibleSection, { id: 'context', title: '上下文窗口', summary, summaryColor: dirty ? COLOR_WARN : undefined },
         !saved ? h(NoticeBox, { notice: doc.loadError || (doc.info ? '请热重载 ChatGPT 插件以启用上下文设置。' : '正在读取上下文设置…') })
           : h('div', { style: { display: 'grid', gap: '9px', fontSize: '12px' } },
             h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center', flexWrap: 'wrap' } },
@@ -1095,7 +1134,7 @@ window.__ModuleLoader__.load({
                 h('option', { value: 'auto' }, '自动（跟随模型）'),
                 mode === 'ceiling' && h('option', { value: 'ceiling', disabled: true }, '旧版上限 ' + formatTokens(contextWindow)),
                 presets.map(n => h('option', { key: n, value: String(n) }, n === catalogMaximum
-                  ? '最大 · ' + formatTokens(n) : n / 1000 + 'K')),
+                  ? (maximum === n ? '当前模型最高' : '全部模型最高') + ' · ' + formatTokens(n) : n / 1000 + 'K')),
                 h('option', { value: 'custom' }, '自定义')),
               choice === 'custom' && h('input', {
                 type: 'text', 'aria-label': '自定义上下文窗口', 'aria-invalid': !!invalid,
@@ -1113,15 +1152,17 @@ window.__ModuleLoader__.load({
                 type: 'button', className: 'dsh-gpt-btn', 'aria-label': '保存上下文窗口',
                 disabled, style: btnStyle(disabled), onClick: () => save(value),
               }, doc.contextSaving ? '保存中…' : '保存并应用'),
-              mode !== 'auto' && h('button', {
+              dirty ? h('button', {
+                type: 'button', className: 'dsh-gpt-btn', disabled: locked, style: btnStyle(locked),
+                onClick: () => { setDraft(null); doc.clearContextNotice() },
+              }, '撤销修改') : mode !== 'auto' && h('button', {
                 type: 'button', className: 'dsh-gpt-btn', disabled: locked,
                 style: btnStyle(locked), onClick: () => save(null),
               }, '恢复自动')),
             h('div', { style: { lineHeight: 1.55, opacity: 0.72, overflowWrap: 'anywhere' } },
               model && h('div', null, model, maximum ? ' · 可用上限 ' + formatTokens(maximum) : '',
                 measured ? ' · Codex 回报 ' + formatTokens(measured) : ''),
-              h('div', null, '应用于本插件的所有模型，下次发送消息时更新对话中的上下文条。'),
-              choice === 'auto' && h('div', null, '自动模式使用模型可用窗口，压缩时机和保留内容由 DSH 决定。'),
+              h('div', null, '对本插件的所有模型生效。下次发送时更新上下文条，压缩由 DSH 管理。'),
               !advertised && h('div', null, '当前模型尚未出现在列表中，请刷新模型。'),
               source === 'estimate' && h('div', null, '尚未读取模型窗口，收到 Codex 回报后会校准。'),
               choice === 'custom' && !invalid && h('div', null, '目标窗口 ' + formatTokens(value))),
@@ -1130,39 +1171,42 @@ window.__ModuleLoader__.load({
     }
 
     // Adapt ChatGPT's owner-only network API to the ACP panel components.
-    function useDoctorController({ data, error, retryRoute, loginRejected, busy: refreshing }) {
+    function useDoctorController({ data, error, retryRoute, loginRejected, diagnosisAt, check, busy: refreshing }) {
       const [info, setInfo] = React.useState(null)
       const [loadError, setLoadError] = React.useState('')
-      const [slow, setSlow] = React.useState(false)
+      const [slowCheck, setSlowCheck] = React.useState(null)
       const [pending, setPending] = React.useState(null)
       const [result, setResult] = React.useState(null)
       const [detailsOpen, setDetailsOpen] = React.useState(false)
       const [editing, setEditing] = React.useState(false)
       const [customProxyUrl, setCustomProxyUrl] = React.useState('')
       const [nodeSearch, setNodeSearch] = React.useState('')
-      const [dragIndex, setDragIndex] = React.useState(null)
+      const [orderView, setOrderView] = React.useState('')
+      const [dragName, setDragName] = React.useState(null)
       const [dragOverIndex, setDragOverIndex] = React.useState(null)
       const lock = React.useRef(false)
       const reread = React.useRef(null)
       const busy = !!pending || refreshing
+      const slow = refreshing && check === slowCheck && !data
+      React.useEffect(() => { setDetailsOpen(false) }, [check])
       React.useEffect(() => {
-        if (!refreshing) { setSlow(false); return }
-        const timer = window.setTimeout(() => setSlow(true), 3000)
+        if (!refreshing) return
+        const timer = window.setTimeout(() => setSlowCheck(check), 3000)
         return () => window.clearTimeout(timer)
-      }, [refreshing])
+      }, [refreshing, check])
 
       async function act(action, params = {}) {
         if (lock.current) return
         lock.current = true
         setPending({ action, ...params })
-        setResult(null)
+        if (action !== 'read') setResult(null)
         const diagnostic = action === 'diagnose' || action === 'repair'
         const change = ['save', 'select', 'sync'].includes(action)
         try {
           const next = await post('network', { action, ...params })
           setInfo(next)
           setLoadError('')
-          if (next.notice) {
+          if (action !== 'read' && (next.notice || action === 'priority' || action === 'policy')) {
             const failed = action === 'measure' && next.nodes?.find(n => n.name === params.node)?.failed
             setResult({ action, kind: failed ? 'warn' : 'ok', text: next.notice })
           }
@@ -1171,7 +1215,8 @@ window.__ModuleLoader__.load({
             if (next.status || next.report) {
               retireRefresh()
               publish({ busy: false, data: next.status || null, error: next.status ? '' : next.report.summary,
-                loginRejected: next.report?.loginRejected === true, retryRoute: false, at: Date.now() })
+                loginRejected: next.report?.loginRejected === true, retryRoute: false,
+                diagnosisAt: next.report?.at, at: next.status ? Date.now() : 0 })
             }
           }
           // A turn can lose authentication while the badge still holds the
@@ -1185,18 +1230,24 @@ window.__ModuleLoader__.load({
             setEditing(false)
             setCustomProxyUrl('')
             setNodeSearch('')
+            setOrderView('')
             void refresh(true, true)
+            if (action === 'select') {
+              setResult({ action, node: params.node, check: snapshot.check, kind: 'ok', text: '已切换到 ' + params.node })
+            }
           }
           return next
         } catch (err) {
           const text = err.message || '操作失败，请重试。'
           if (action === 'read') setLoadError(text)
           else {
-            setResult({ action, kind: 'error', text })
+            setResult({ action, node: params.node, check: snapshot.check, kind: 'error', text })
             // Re-read the confirmed state, never retry a write.
             if (change || action === 'priority' || action === 'context') {
-              try { setInfo(await post('network', { action: 'read' })) }
-              catch (readError) { setLoadError(readError.message) }
+              try {
+                setInfo(await post('network', { action: 'read' }))
+                setLoadError('')
+              } catch (readError) { setLoadError(readError.message) }
             }
           }
         } finally {
@@ -1247,25 +1298,54 @@ window.__ModuleLoader__.load({
         if (node.failed || node.delay) delayMap[node.name] = { ok: !node.failed, delayMs: node.delay }
       }
       const priority = (order, disabled = disabledSet) => act('priority', { order, disabled: [...disabled] })
-      const latency = name => delayMap[name]?.delayMs || Infinity
+      // Keep live routing tied to saved priority until the preview is applied.
+      const latency = name => !disabledSet.has(name) && delayMap[name]?.ok ? delayMap[name].delayMs : Infinity
+      const viewOrder = orderView === 'delay' ? [...nodeOrder].sort((a, b) => latency(a) - latency(b))
+        : orderView === 'default' ? nodes.map(n => n.name) : nodeOrder
       const proxyMode = editing ? 'custom' : info?.mode
-      const label = [route.actual || data?.network || '待连接', route.activeNode].filter(Boolean).join(' · ')
+      const label = loadError ? '线路待确认'
+        : [route.actual || data?.network, route.activeNode].filter(Boolean).join(' · ') || '线路待确认'
       const action = pending?.action
       const notice = (...actions) => actions.includes(result?.action) ? result : null
-      const saving = ['policy', 'priority'].includes(action)
-      const saveNotice = notice('policy', 'priority')
+      const reload = () => act('read')
       const report = loginRejected && !current?.report?.loginRejected ? undefined : current?.report
       const connected = data && !error
-      const alternate = ((refreshing && slow) || retryRoute) && info?.mode === 'clash_isolated' && !fallbackUsed &&
-        nodeOrder.find(name => !nodeMetaByName.get(name)?.active && !disabledSet.has(name))
-      const checking = current?.runtime?.connected
-        ? label + ' · 正在验证 ChatGPT 登录、模型和额度…' : '正在启动本机 Codex…'
+      // A successful select changes the route. Only the subsequent status
+      // check can confirm the login. Keep both outcomes next to the shortcut.
+      const selection = result?.check === check && notice('select')
+      const activeNode = !fallbackUsed && route.actual !== '不可用' &&
+        (route.activeNode || nodes.find(n => n.active && !n.disabled)?.name)
+      let switchNotice
+      if (action === 'select') {
+        switchNotice = selection?.kind === 'error'
+          ? { kind: 'warn', text: selection.text + ' 正在确认当前节点…' }
+          : { kind: 'info', text: '正在切换到 ' + pending.node + '…' }
+      } else if (selection?.kind === 'error') {
+        const confirmed = !loadError && activeNode
+        if (confirmed === selection.node) {
+          switchNotice = { kind: 'warn', text: '已确认当前节点为 ' + confirmed + '，保存结果待确认。请刷新检查连接。' }
+        } else {
+          const outcome = confirmed ? '未切换到 ' : '未能确认切换到 '
+          switchNotice = { kind: 'error', text: outcome + selection.node + '。' + selection.text +
+            (confirmed ? ' 当前节点：' + confirmed : '') }
+        }
+      } else if (selection && !fallbackUsed && (!activeNode || activeNode === selection.node)) {
+        switchNotice = { kind: refreshing ? 'info' : connected ? 'ok' : 'warn', text: selection.text +
+          (refreshing ? '，正在验证 ChatGPT 登录…' : connected ? '，已验证 ChatGPT 登录。' : '，ChatGPT 登录尚未确认。') }
+      }
+      const alternatives = nodeOrder.filter(name => name !== activeNode && !disabledSet.has(name))
+      const alternate = action !== 'select' && (slow || retryRoute) &&
+        info?.mode === 'clash_isolated' && !fallbackUsed && !loadError &&
+        (alternatives.find(name => name !== selection?.node) || alternatives[0])
+      const checking = slow ? '连接检查仍在进行，最多等待 ' + STATUS_TIMEOUT_MS / 1000 + ' 秒。可点击「立即诊断」。'
+        : current?.runtime?.connected ? label + ' · 正在验证 ChatGPT 登录、模型和额度…' : '正在启动本机 Codex…'
       return {
-        current, route, info, busy, alternate, networkBusy: !!pending, loadError, reload: () => act('read'),
+        current, route, info, busy, alternate, networkBusy: !!pending, loadError, reload,
         report, history: current?.history || [], detailsOpen, setDetailsOpen,
-        tone: error ? COLOR_ERR : !connected ? COLOR_MUTED : data.warning ? COLOR_WARN : COLOR_OK,
-        latestIssue: report?.ok && (error || data?.warning || route.warning),
-        summary: error || data?.warning || (connected ? label + ' · Codex 运行中' : checking),
+        tone: error ? COLOR_ERR : !connected ? COLOR_MUTED : route.warning ? COLOR_WARN : COLOR_OK,
+        previousReport: report && diagnosisAt !== report.at,
+        summary: error || (connected ? route.warning || label + ' · 已通过登录验证' : checking),
+        switchNotice,
         runningAction: action === 'diagnose' ? 'check' : action,
         handleRunDoctor: kind => act(kind === 'check' ? 'diagnose' : 'repair'),
         doctorNotice: notice('diagnose', 'repair'),
@@ -1289,8 +1369,8 @@ window.__ModuleLoader__.load({
         handleCustomProxyUrlChange(value) { setCustomProxyUrl(value); setResult(null) },
         handleTestCustomProxy: () => act('testCustom', { custom: customProxyUrl.trim() }),
         handleSaveCustomProxy: () => act('save', { mode: 'custom', custom: customProxyUrl.trim() }),
-        saveState: saving ? 'saving' : !saveNotice ? 'idle' : saveNotice.kind === 'error' ? 'error' : 'saved',
-        saveError: saveNotice?.text,
+        policyStatus: { saving: action === 'policy', notice: notice('policy') },
+        priorityStatus: { saving: action === 'priority', notice: notice('priority') },
         doctorEnabled: info?.autoRepair !== false, stallTimeoutSec: (info?.firstTimeout ?? 45000) / 1000,
         clashEnabled: info?.autoFailover !== false, allowFallback: info?.allowSharedFallback !== false,
         handleToggleDoctor: autoRepair => act('policy', { autoRepair }),
@@ -1299,21 +1379,27 @@ window.__ModuleLoader__.load({
         handleFallback: allowSharedFallback => act('save', { mode: 'clash_isolated', allowSharedFallback }),
         clash: {
           available: nodes.length > 0, nodes,
-          activeNode: fallbackUsed || route.actual === '不可用' ? null : nodes.find(n => n.active && !n.disabled)?.name,
+          activeNode: !loadError && activeNode,
           isolated: true, version: route.core?.version, mixedPort: route.core?.port,
         },
         nodeOrder, disabledSet, nodeMetaByName, delayMap, nodeSearch, setNodeSearch,
-        dragIndex, setDragIndex, dragOverIndex, setDragOverIndex,
+        dragName, setDragName, dragOverIndex, setDragOverIndex,
         syncBusy: action === 'sync', testingNodes: action === 'measureAll', reloadingNodes: action === 'read',
         switchingNode: action === 'select' ? pending.node : '',
-        clashNotice: notice('sync', 'measureAll', 'measure', 'select'),
+        clashNotice: switchNotice || notice('sync', 'measureAll', 'measure'),
         handleSyncIsolatedNodes: () => act('sync'),
-        handleReloadNodes: () => act('read'),
+        handleReloadNodes: () => { setResult(null); return reload() },
         handleTestAllNodes: () => act('measureAll'),
         measure: node => act('measure', { node }),
         handleSelectNode: node => act('select', { node }),
-        resetDefaultOrder: () => priority(nodes.map(n => n.name)),
-        sortNodesByDelay: () => priority([...nodeOrder].sort((a, b) => latency(a) - latency(b))),
+        orderView, viewOrder,
+        previewOrder(mode) {
+          if (result?.action === 'priority') setResult(null)
+          setOrderView(mode)
+        },
+        async applyOrder() {
+          if (orderView && await priority(viewOrder)) setOrderView('')
+        },
         toggleNodeEnabled(name) {
           const disabled = new Set(disabledSet)
           if (!disabled.delete(name)) disabled.add(name)
@@ -1357,13 +1443,15 @@ window.__ModuleLoader__.load({
       const { context, stats, lastFailure } = runtime || {}
       const gateway = route.gateway
       const plan = planLabels.get(data?.planType)
-      const subtitle = error ? 'ChatGPT 连接异常' : data ? '已通过 Codex 登录' :
+      const subtitle = error ? state.loginRejected ? '请重新登录 ChatGPT' : 'ChatGPT 连接异常' : data ? '已通过 Codex 登录' :
         runtime?.connected ? '本机 Codex 已启动，正在检查 ChatGPT…' : '正在启动本机 Codex…'
-      const headerTimeText = ago(at)
+      const headerTimeText = error ? at ? '上次成功 ' + shortTime(at) : '检查未通过' : ago(at)
       const manualRefreshing = doc.busy
       const manualRefresh = async () => { await refresh(true); await loadDoctor() }
       const displayModels = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
-      const modelsSummary = !data && busy ? '正在读取 · Codex' : displayModels.length + ' 个模型 · 动态拉取 · Codex'
+      const activeModel = selectedModel && displayModels.find(model => model.id === selectedModel)
+      const modelsSummary = !data ? busy ? '正在读取 · Codex' : '未能读取模型'
+        : displayModels.length + ' 个模型 · ' + (activeModel ? '当前 ' + activeModel.name : '动态拉取 · Codex')
       const modelsBusy = busy
       const refreshModelsNow = () => refresh(true)
       const modelsNotice = error ? { kind: 'error', text: error } : null
@@ -1423,8 +1511,10 @@ window.__ModuleLoader__.load({
             ? h('div', { style: { ...card, height: '96px', opacity: 0.5, fontSize: '12px', display: 'flex', alignItems: 'center' } }, '正在读取订阅额度…')
             : !hasGoodQuota
               ? h('div', { 'data-quota-error': 'true', style: { ...card, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
-                h('span', { style: { fontSize: '12px', opacity: 0.85, minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' } }, error || data?.warning || '暂时读不到订阅额度'),
-                h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: forceRefreshQuota, disabled: manualRefreshing, style: miniBtnStyle(manualRefreshing) }, manualRefreshing ? '刷新中…' : '重试读取'))
+                h('span', { style: { fontSize: '12px', opacity: 0.85, minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' } },
+                  error ? state.loginRejected ? '重新登录后刷新额度。' : '连接恢复后可查看额度。'
+                    : '暂时读不到订阅额度，仍可尝试发送消息。'),
+                !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: forceRefreshQuota, disabled: manualRefreshing, style: miniBtnStyle(manualRefreshing) }, manualRefreshing ? '刷新中…' : '重试读取'))
               : h('div', { 'data-quota-windows': windows.length, style: { display: 'grid', gap: '10px',
                 gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))' } },
                 windows.map((w, i) => h(WindowCard, {
@@ -1433,7 +1523,7 @@ window.__ModuleLoader__.load({
                     label: w.minutes ? period(w.minutes) + '额度' : '' }),
                   bucket: {
                     remaining: w.remaining / 100,
-                    resetTime: resetDate(w)?.toISOString(),
+                  resetTime: resetDate(w),
                   },
                 })))),
 
@@ -1492,6 +1582,7 @@ window.__ModuleLoader__.load({
               modelsNotice && h(NoticeBox, { notice: modelsNotice }),
               displayModels.length > 0
                 ? h('div', { style: { display: 'grid', gap: '7px' } },
+                  h('div', { style: { fontSize: '11px', opacity: 0.7 } }, '请在对话的模型菜单中切换模型和思考强度。'),
                   displayModels.map((model) => h('div', {
                     key: `${model.provider ?? ''}-${model.id}`,
                     style: {
@@ -1502,7 +1593,11 @@ window.__ModuleLoader__.load({
                     },
                   },
                     h('div', { style: { minWidth: 0 } },
-                      h('div', { style: { fontSize: '12px', fontWeight: 500, overflowWrap: 'anywhere' } }, model.name),
+                      h('div', { style: { fontSize: '12px', fontWeight: 500, overflowWrap: 'anywhere' } }, model.name,
+                        model === activeModel && h('span', { 'data-current-model': model.id, style: {
+                          marginLeft: '6px', fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+                          background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, whiteSpace: 'nowrap',
+                        } }, '当前')),
                       h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '1px', overflowWrap: 'anywhere' } }, model.id)),
                     h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
                       (model.efforts ?? []).length > 0
@@ -1518,7 +1613,7 @@ window.__ModuleLoader__.load({
                               border: isDefault ? '1px solid rgba(88,166,255,0.45)' : '1px solid transparent',
                               opacity: isDefault ? 0.95 : 0.8,
                             },
-                          }, effortText)
+                          }, isDefault ? effortText + ' · 默认' : effortText)
                         })
                         : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
                 : h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
