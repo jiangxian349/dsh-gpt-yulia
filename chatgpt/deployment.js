@@ -6,6 +6,7 @@ import { delimiter, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { buildProxyEnv, PROXY_MODE_LABELS } from './proxy/manager.js'
 import { scopeCodexHome } from './codex-home.js'
+import { validWindow } from './context.js'
 
 export function settings(env = process.env) {
   const file = env.DSH_GPT_LOCAL_FILE || join(homedir(), '.dsh', 'dsh-gpt-yulia.local.json')
@@ -40,6 +41,7 @@ export function settings(env = process.env) {
     firstTimeout: Number.isSafeInteger(cfg.firstResponseTimeoutMs) && cfg.firstResponseTimeoutMs >= 0 ? cfg.firstResponseTimeoutMs : 45_000,
     timeout: Number.isSafeInteger(cfg.idleTimeoutMs) && cfg.idleTimeoutMs > 0 ? cfg.idleTimeoutMs : 180_000,
     contextWindow: Number.isSafeInteger(cfg.contextWindow) && cfg.contextWindow > 0 ? cfg.contextWindow : undefined,
+    contextWindowMode: cfg.contextWindowMode === 'manual' && validWindow(cfg.contextWindow) ? 'manual' : undefined,
   }
 }
 
@@ -56,12 +58,21 @@ export async function systemProxyEnabled() {
 }
 
 export function saveProxy(file, proxy, policy = {}) {
+  saveSettings(file, { proxy, ...policy })
+}
+
+export function saveContextWindow(file, value) {
+  // JSON serialization drops undefined keys when returning to automatic.
+  saveSettings(file, { contextWindow: value ?? undefined, contextWindowMode: value == null ? undefined : 'manual' })
+}
+
+function saveSettings(file, patch) {
   const cfg = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : {}
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error('无效配置')
   mkdirSync(dirname(file), { recursive: true })
   const temp = file + '.' + randomUUID() + '.tmp'
   try {
-    writeFileSync(temp, JSON.stringify({ ...cfg, proxy, ...policy }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+    writeFileSync(temp, JSON.stringify({ ...cfg, ...patch }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
     renameSync(temp, file)
   } catch (error) {
     try { unlinkSync(temp) } catch { /* nothing written */ }
@@ -108,5 +119,7 @@ export async function launchSpec(config, manager, baseEnv = process.env) {
   if (mode !== 'inherit') command.args.push('-c', 'features.system_proxy_fallback=false', '-c', 'features.respect_system_proxy=false')
   if (mode === 'direct') env.NO_PROXY = env.no_proxy = '*'
   if (command.file === process.execPath) env.ELECTRON_RUN_AS_NODE = '1'
-  return { ...command, env, cleanup: mode === 'inherit' ? undefined : scopeCodexHome(env) }
+  const cleanup = mode === 'inherit' ? undefined : scopeCodexHome(env)
+  const modelCache = join(env.CODEX_HOME || join(homedir(), '.codex'), 'models_cache.json')
+  return { ...command, env, cleanup, modelCache }
 }

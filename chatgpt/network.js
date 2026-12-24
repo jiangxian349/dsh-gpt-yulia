@@ -1,4 +1,5 @@
-import { saveProxy, systemProxyEnabled } from './deployment.js'
+import { saveContextWindow, saveProxy, systemProxyEnabled } from './deployment.js'
+import { MAX_WINDOW, validWindow } from './context.js'
 import { parseUpstreamUrl, probeProxyProtocol } from './proxy/gateway.js'
 import { PROXY_MODE_LABELS, strictIsolated } from './proxy/manager.js'
 import { describe } from './rpc.js'
@@ -67,6 +68,22 @@ async function savePolicy(runtime, request) {
 function busy(runtime) {
   return runtime.locks.size || runtime.opening || (!runtime.statusRead && (runtime.checking || runtime.readingAccount || runtime.refreshing)) ||
     [...runtime.sessions.values()].some(s => s.calls.size)
+}
+
+function applyContextWindow(runtime, value) {
+  const max = runtime.contextSettings().catalogMaximum ?? MAX_WINDOW
+  if (value !== null && (!validWindow(value) || value > max)) {
+    throw new Error('上下文窗口须为 1 到 ' + max + ' 之间的整数。')
+  }
+  if (runtime.locks.size || [...runtime.sessions.values()].some(s => s.calls.size)) {
+    throw new Error('正在生成或等待工具回传，请在本轮结束后再修改上下文。')
+  }
+  try { saveContextWindow(runtime.config.file, value) }
+  catch { throw new Error('无法保存上下文窗口，请检查配置文件及写入权限。') }
+  runtime.config.contextWindow = value ?? undefined
+  runtime.config.contextWindowMode = value === null ? undefined : 'manual'
+  runtime.windows.clear()
+  return '已保存，下次发送消息时更新 DSH 上下文窗口。'
 }
 
 async function diagnose(runtime, repair) {
@@ -199,7 +216,9 @@ export async function networkControl(runtime, request) {
   let status
   if (runtime.stopped) throw new Error('插件已卸载。')
   if (action !== 'read' && (runtime.switching || runtime.probing)) throw new Error('正在处理网络设置，请稍后再试。')
-  if (['policy', 'priority'].includes(action)) {
+  if (action === 'context') {
+    notice = applyContextWindow(runtime, request.contextWindow)
+  } else if (['policy', 'priority'].includes(action)) {
     runtime.probing = true
     try { notice = await savePolicy(runtime, request) } finally { runtime.probing = false }
   } else if (action === 'save' || action === 'select' || action === 'sync') {

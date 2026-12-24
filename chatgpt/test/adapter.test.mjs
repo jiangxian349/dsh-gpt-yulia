@@ -774,7 +774,7 @@ test('image positions identify the original user and tool message after replay',
   assert.deepEqual(pair.map(b => b.text ?? b.type), ['before', 'image', 'between', 'image', 'after'])
 })
 
-test('configured context is only an advertised ceiling and unrelated quota IDs never fill empty windows', async () => {
+test('legacy context is only an advertised ceiling and unrelated quota IDs never fill empty windows', async () => {
   assert.deepEqual(contextLimits({ contextWindow: 800000 }), { advertised: 115200, input: 117760 })
   assert.equal(contextLimits({ contextWindow: 800000 }, 1000000).advertised, 800000)
   assert.equal(contextLimits({ contextWindow: 16000 }).advertised, 16000)

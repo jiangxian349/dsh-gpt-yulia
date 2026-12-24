@@ -1,16 +1,48 @@
+import { readFile } from 'node:fs/promises'
 import { failure } from './rpc.js'
 
 const DEFAULT_WINDOW = 128_000
+export const MAX_WINDOW = 10_000_000
 const valid = n => Number.isSafeInteger(n) && n > 0
-export function contextLimits(config, reported, maxTokens) {
-  const physical = valid(reported) ? reported : DEFAULT_WINDOW
-  // DSH basic compaction normally starts at 80% of the advertised capacity.
-  // Advertise less than the physical size to leave room for its summarizer.
+export const validWindow = n => valid(n) && n <= MAX_WINDOW
+
+// model/list does not always include window sizes. Use only numeric hints
+// for the exact slugs in this child process's current catalog. The cache
+// can also contain account metadata and model instructions. Never expose it.
+export async function modelWindows(file, catalog) {
+  const hints = new Map()
+  if (!file) return hints
+  try {
+    const cache = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
+    if (!Array.isArray(cache?.models)) return hints
+    for (const m of cache.models) {
+      if (!catalog.has(m?.slug) || !validWindow(m.context_window)) continue
+      const value = m.effective_context_window_percent
+      const percent = valid(value) && value <= 100 ? value : 100
+      const effective = Math.floor(m.context_window * percent / 100)
+      const maximum = validWindow(m.max_context_window) && m.max_context_window >= m.context_window
+        ? Math.floor(m.max_context_window * percent / 100) : undefined
+      if (effective) hints.set(m.slug, { effective, maximum, percent })
+    }
+  } catch { /* The cache is optional and may be getting replaced by Codex. */ }
+  return hints
+}
+
+export function contextLimits(config, reported, maxTokens, hint) {
+  const manual = config.contextWindowMode === 'manual' && validWindow(config.contextWindow)
+  const requested = manual ? Math.min(config.contextWindow, hint?.maximum ?? MAX_WINDOW) : undefined
+  // A manual value is the usable DSH window. Codex applies its own model
+  // percentage to the raw thread setting. Account for it exactly once.
+  const override = manual ? Math.ceil(requested * 100 / (hint?.percent ?? 100)) : undefined
+  const measured = validWindow(reported) ? reported : undefined
+  const physical = manual ? Math.min(requested, measured ?? requested)
+    : measured ?? hint?.effective ?? DEFAULT_WINDOW
+  // Preserve the old ceiling-only setting for existing installations.
   const ceiling = valid(config.contextWindow) ? config.contextWindow : Infinity
-  const advertised = Math.max(1, Math.min(ceiling, Math.floor(physical * 0.9)))
+  const advertised = manual ? physical : Math.max(1, Math.min(ceiling, Math.floor(physical * 0.9)))
   const reserve = Math.min(16_384, Math.ceil(physical * 0.08))
   const output = valid(maxTokens) ? Math.max(reserve, Math.min(maxTokens, Math.floor(physical / 4))) : reserve
-  return { advertised, input: physical - output }
+  return { advertised, input: physical - output, ...(manual ? { override } : {}) }
 }
 
 // Approximation only. Count CJK separately from ASCII and never cut bytes out
@@ -33,11 +65,12 @@ export function checkBudget(items, budget, used = 0) {
 
 // DSH persists this envelope on each assistant message. It is a hint only,
 // never a thread handle or an instruction. A fresh server report wins.
-export function historyWindow(messages, provider, model) {
+export function historyWindow(messages, provider, model, override) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const { role, source } = messages[i]
     if (role !== 'assistant' || source?.provider !== provider || source.model !== model) continue
-    const hint = source.replayState?.response?.codexWindow
-    if (valid(hint) && hint <= 10_000_000) return hint
+    const response = source.replayState?.response
+    if (response?.codexWindowOverride !== override) continue
+    if (validWindow(response?.codexWindow)) return response.codexWindow
   }
 }

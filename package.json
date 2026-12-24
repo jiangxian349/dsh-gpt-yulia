@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-yulia",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "license": "MIT",
   "type": "module",
   "description": "ChatGPT models in DeepSeek Harness via the official Codex app server, with DSH tools, streaming, images and subscription usage.",

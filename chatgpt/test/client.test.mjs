@@ -152,7 +152,7 @@ test('ACP settings use independent collapsed sections, quota cards, four diagnos
     ...(body.action === 'diagnose' ? { status, report } : {}),
   })
   assert.deepEqual(ui.all().filter(n => n.props['data-open'] === 'false').map(n => n.props['data-collapsible']),
-    ['logs', 'clash', 'models', 'connection'])
+    ['context', 'logs', 'clash', 'models', 'connection'])
   assert.match(ui.text(), /五小时额度87%.*周额度0%/)
   assert.doesNotMatch(ui.text(), /历史记录|m-1|凭证/)
   await ui.click(ui.button('立即诊断'))
@@ -372,4 +372,79 @@ test('a failed login offers a quick switch only when the server reports a route 
   failure = { ok: false, error: '429 Too Many Requests', retryRoute: false }
   await ui.click(ui.button('刷新'))
   assert.equal(ui.button('切换到 B'), undefined)
+})
+
+test('context panel saves presets, validates a custom value, supports Enter and resets to auto without a reconnect', async t => {
+  let current = null, statusCalls = 0
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') { statusCalls++; return { ok: true, models: [] } }
+    if (body.action === 'context') current = body.contextWindow
+    return { ok: true, mode: 'inherit', contextSettings: {
+      mode: current ? 'manual' : 'auto', contextWindow: current, model: 'gpt-sample',
+      advertised: current ?? 232560, maximum: 828400, catalogMaximum: 828400,
+    }, notice: body.action === 'context' ? '已保存' : '' }
+  })
+  const summary = () => ui.text(ui.find('data-collapsible', 'context'))
+  const pick = async value => {
+    ui.find('aria-label', '上下文窗口').props.onChange({ target: { value } })
+    await ui.flush()
+  }
+  const input = () => ui.find('aria-label', '自定义上下文窗口')
+  const save = () => ui.find('aria-label', '保存上下文窗口')
+  const change = async value => {
+    input().props.onChange({ target: { value } })
+    await ui.flush()
+  }
+  assert.match(summary(), /自动.*232,560/)
+  await ui.expand('context')
+  assert.ok(save().props.disabled)
+  await pick('512000')
+  assert.equal(current, null)
+  await ui.click(save())
+  assert.match(summary(), /手动.*512,000/)
+  assert.equal(ui.find('aria-label', '上下文窗口').props.value, '512000')
+  await pick('custom')
+  for (const value of ['', '-1', '0', '0.1', '12e4', '1M', '828401', 'hello', '9007199254740992']) {
+    await change(value)
+    assert.ok(save().props.disabled)
+    assert.equal(input().props['aria-invalid'], true)
+    assert.match(summary(), /828,400/)
+  }
+  await change('640,000')
+  assert.match(summary(), /目标窗口 640,000/)
+  await change('640k')
+  assert.match(summary(), /目标窗口 640,000/)
+  let prevented = false
+  input().props.onKeyDown({ key: 'Enter', preventDefault() { prevented = true } })
+  await ui.flush()
+  assert.ok(prevented)
+  assert.equal(current, 640000)
+  assert.equal(input().props.value, '640000')
+  await ui.click(ui.button('恢复自动'))
+  assert.equal(current, null)
+  assert.match(summary(), /自动.*232,560/)
+  assert.equal(statusCalls, 1)
+  assert.deepEqual(ui.actions.filter(a => a.action === 'context').map(a => a.contextWindow), [512000, 640000, null])
+})
+
+test('the context panel keeps an unsaved draft after a rejected edit and explains an old ceiling', async t => {
+  const ui = await mount(t, (route, body) => {
+    if (route === 'status') return { ok: false, error: 'offline' }
+    if (body.action === 'context') return { ok: false, error: '等待工具回传' }
+    return { ok: true, mode: 'inherit', contextSettings: {
+      mode: 'ceiling', contextWindow: 120000, advertised: 115200, model: 'sample',
+      maximum: 500000, catalogMaximum: 800000,
+    } }
+  })
+  await ui.expand('context')
+  assert.match(ui.text(), /旧配置只限制/)
+  const select = () => ui.find('aria-label', '上下文窗口')
+  select().props.onChange({ target: { value: '512000' } })
+  await ui.flush()
+  assert.match(ui.text(), /sample 最多可用 500,000/)
+  await ui.click(ui.find('aria-label', '保存上下文窗口'))
+  assert.match(ui.text(), /等待工具回传/)
+  assert.equal(select().props.value, '512000')
+  assert.match(ui.text(), /旧版上限 · 115,200/)
+  assert.equal(ui.actions.filter(a => a.action === 'context').length, 1)
 })

@@ -1024,6 +1024,89 @@ window.__ModuleLoader__.load({
           doc.clashNotice && h(NoticeBox, { notice: doc.clashNotice, style: { marginTop: '8px' } })))
     }
 
+    const formatTokens = n => n.toLocaleString('en-US') + ' token'
+    function parseWindow(text) {
+      const match = /^([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\s*([km]?)$/i.exec(text.trim().replace(/，/g, ','))
+      return match ? Number(match[1].replace(/,/g, '')) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] || 1) : NaN
+    }
+
+    function ContextSection({ doc }) {
+      const [draft, setDraft] = React.useState(null)
+      const saved = doc.current?.contextSettings ?? doc.info?.contextSettings
+      const { mode, contextWindow, model, advertised, maximum, catalogMaximum, measured } = saved || {}
+      const limit = catalogMaximum ?? 10_000_000
+      const presets = [64000, 128000, 200000, 256000, 272000, 400000, 500000, 512000, 800000].filter(n => n <= limit)
+      if (catalogMaximum && !presets.includes(catalogMaximum)) presets.push(catalogMaximum)
+      const choice = draft?.choice ?? (mode === 'manual'
+        ? presets.includes(contextWindow) ? String(contextWindow) : 'custom'
+        : mode || 'auto')
+      const text = draft?.text ?? String(contextWindow ?? '')
+      const value = choice === 'auto' ? null : choice === 'custom' ? parseWindow(text) : Number(choice)
+      const invalid = choice !== 'ceiling' && value !== null &&
+        (!Number.isSafeInteger(value) || value < 1 || value > limit)
+      const locked = !saved || doc.networkBusy
+      const unchanged = choice === 'ceiling' || (mode !== 'ceiling' && contextWindow === value)
+      const disabled = locked || invalid || unchanged
+      const edit = patch => { doc.clearContextNotice(); setDraft({ choice, text, ...patch }) }
+      const save = async target => {
+        if (await doc.saveContext(target)) setDraft(null)
+      }
+      const controlStyle = { fontSize: '12px', padding: '5px 8px', borderRadius: '6px', minWidth: 0 }
+      const label = mode === 'ceiling' ? '旧版上限' : mode === 'manual' ? '手动' : '自动'
+      const summary = saved ? label + ' · ' + (saved.source === 'estimate' ? '预估 ' : '') + formatTokens(advertised) : '读取设置'
+      let tip = ''
+      if (invalid) tip = '请输入 1 至 ' + limit.toLocaleString('en-US') + ' 之间的整数，可使用 K 或 M。'
+      else if (choice === 'ceiling') tip = '旧配置只限制 DSH 上限。选择预设或自定义并保存后，Codex 会同步调整。'
+      else if (value && maximum && value > maximum) tip = model + ' 最多可用 ' + formatTokens(maximum) + '，将按模型上限生效。'
+      else if (value && value < 32000) tip = '窗口较小，系统提示词和工具定义可能占满上下文。'
+      else if (mode === 'manual' && unchanged && measured && measured < contextWindow) {
+        tip = 'Codex 回报的可用窗口小于设定值，已按实际窗口调整。'
+      }
+      return h(CollapsibleSection, { id: 'context', title: '上下文窗口', summary },
+        !saved ? h(NoticeBox, { notice: doc.loadError || (doc.info ? '请热重载 ChatGPT 插件以启用上下文设置。' : '正在读取上下文设置…') })
+          : h('div', { style: { display: 'grid', gap: '9px', fontSize: '12px' } },
+            h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center', flexWrap: 'wrap' } },
+              h('select', {
+                'aria-label': '上下文窗口', className: 'dsh-gpt-select', value: choice, disabled: locked,
+                style: { ...controlStyle, flex: '1 1 140px' },
+                onChange: e => edit({ choice: e.target.value }),
+              },
+                h('option', { value: 'auto' }, '自动（跟随模型）'),
+                mode === 'ceiling' && h('option', { value: 'ceiling', disabled: true }, '旧版上限 ' + formatTokens(contextWindow)),
+                presets.map(n => h('option', { key: n, value: String(n) }, n === catalogMaximum
+                  ? '最大 · ' + formatTokens(n) : n / 1000 + 'K')),
+                h('option', { value: 'custom' }, '自定义')),
+              choice === 'custom' && h('input', {
+                type: 'text', 'aria-label': '自定义上下文窗口', 'aria-invalid': !!invalid,
+                className: 'dsh-gpt-select', placeholder: '如 512000 或 512K',
+                style: { ...controlStyle, flex: '1 1 135px' }, value: text, disabled: locked,
+                onChange: e => edit({ text: e.target.value }),
+                onKeyDown: e => {
+                  if (e.key === 'Enter' && !e.nativeEvent?.isComposing && !disabled) {
+                    e.preventDefault()
+                    void save(value)
+                  }
+                },
+              }),
+              h('button', {
+                type: 'button', className: 'dsh-gpt-btn', 'aria-label': '保存上下文窗口',
+                disabled, style: btnStyle(disabled), onClick: () => save(value),
+              }, doc.contextSaving ? '保存中…' : '保存并应用'),
+              mode !== 'auto' && h('button', {
+                type: 'button', className: 'dsh-gpt-btn', disabled: locked,
+                style: btnStyle(locked), onClick: () => save(null),
+              }, '恢复自动')),
+            h('div', { style: { lineHeight: 1.55, opacity: 0.72, overflowWrap: 'anywhere' } },
+              model && h('div', null, model, maximum ? ' · 可用上限 ' + formatTokens(maximum) : '',
+                measured ? ' · Codex 回报 ' + formatTokens(measured) : ''),
+              h('div', null, '应用于本插件的所有模型，下次发送消息时更新对话中的上下文条。'),
+              choice === 'auto' && h('div', null, '自动模式按模型可用窗口预留 10% 给压缩。'),
+              saved.source === 'estimate' && h('div', null, '尚未读取模型窗口，收到 Codex 回报后会校准。'),
+              choice === 'custom' && !invalid && h('div', null, '目标窗口 ' + formatTokens(value))),
+            tip && h(NoticeBox, { notice: { kind: invalid ? 'error' : 'warn', text: tip } }),
+            doc.contextNotice && h(NoticeBox, { notice: doc.contextNotice })))
+    }
+
     // Adapt ChatGPT's owner-only network API to the ACP panel components.
     function useDoctorController({ data, error, retryRoute, busy: refreshing }) {
       const [info, setInfo] = React.useState(null)
@@ -1074,13 +1157,14 @@ window.__ModuleLoader__.load({
             setNodeSearch('')
             void refresh(true, true)
           }
+          return next
         } catch (err) {
           const text = err.message || '操作失败，请重试。'
           if (action === 'read') setLoadError(text)
           else {
             setResult({ action, kind: 'error', text })
             // Re-read the confirmed state, never retry a write.
-            if (change || action === 'priority') {
+            if (change || action === 'priority' || action === 'context') {
               try { setInfo(await post('network', { action: 'read' })) }
               catch (readError) { setLoadError(readError.message) }
             }
@@ -1155,6 +1239,9 @@ window.__ModuleLoader__.load({
         runningAction: action === 'diagnose' ? 'check' : action,
         handleRunDoctor: kind => act(kind === 'check' ? 'diagnose' : 'repair'),
         doctorNotice: notice('diagnose', 'repair'),
+        contextNotice: notice('context'), contextSaving: action === 'context',
+        clearContextNotice: () => { if (result?.action === 'context') setResult(null) },
+        saveContext: contextWindow => act('context', { contextWindow }),
         proxySettings: {
           systemProxy: { enabled: info?.systemProxy },
           effective: { label, error: route.actual === '不可用', warning: route.warning, fallbackUsed },
@@ -1303,6 +1390,7 @@ window.__ModuleLoader__.load({
 
         /* 3. Secondary / verbose sections collapsed by default */
         h('div', { 'data-section': 'collapsibles', style: { display: 'grid', gap: '8px', marginTop: '16px' } },
+          h(ContextSection, { doc }),
           /* Repair & diagnostic log — hidden by default */
           h(CollapsibleSection, {
             id: 'logs',
@@ -1423,7 +1511,7 @@ window.__ModuleLoader__.load({
                 ' · 缓存读取 ' + lastUsage.cacheReadTokens + ' · 缓存写入 ' + lastUsage.cacheWriteTokens +
                 ' · 输出 ' + lastUsage.outputTokens + ' · 合计 ' + lastUsage.turnTokens),
               h('div', { style: { fontSize: '11px', opacity: 0.48, marginTop: '8px' } },
-                '代理配置与节点优先级保存在 ~/.dsh/dsh-gpt-yulia.local.json。运行统计与排查日志在热重载后重置。')))),
+                '上下文窗口、代理配置与节点优先级保存在 ~/.dsh/dsh-gpt-yulia.local.json。运行统计与排查日志在热重载后重置。')))),
       )
     }
 

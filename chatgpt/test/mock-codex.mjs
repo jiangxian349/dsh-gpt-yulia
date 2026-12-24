@@ -19,7 +19,9 @@ function respond(threadId, turnId, text, phase = 'final_answer') {
     note('item/agentMessage/delta', { itemId: 'answer', delta: text.slice(3) })
   }
   note('item/completed', { item: { type: 'agentMessage', id: 'answer', text, phase } })
-  note('thread/tokenUsage/updated', { tokenUsage: { modelContextWindow: 500000, last: {
+  const requested = sessions.get(threadId)?.config?.model_context_window
+  const modelContextWindow = mode === 'context' ? Math.floor((requested ?? 272000) * 0.95) : 500000
+  note('thread/tokenUsage/updated', { tokenUsage: { modelContextWindow, last: {
     inputTokens: 100, outputTokens: 20, cachedInputTokens: 60, cacheWriteInputTokens: 10, reasoningOutputTokens: 12,
   } } })
   note('turn/completed', { turn: { id: turnId, status: 'completed' } })

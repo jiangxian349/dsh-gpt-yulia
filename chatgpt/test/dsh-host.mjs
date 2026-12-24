@@ -1,12 +1,16 @@
 // Local integration check. No mutation of the running desktop profile.
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { constants, copyFileSync, unlinkSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { hostLibraries } from './dsh-libraries.mjs'
 const plugin = await import(process.env.DSH_GPT_TEST_ENTRY ? pathToFileURL(process.env.DSH_GPT_TEST_ENTRY) : '../index.js')
 
 const offline = process.argv.includes('--offline')
+const settingsFile = resolve('dsh-host-' + randomUUID() + '.local.json')
 if (offline) {
-  process.env.DSH_GPT_LOCAL_FILE = fileURLToPath(new URL('../../dsh-gpt-yulia.local.example.json', import.meta.url))
+  process.env.DSH_GPT_LOCAL_FILE = settingsFile
   const mock = fileURLToPath(new URL('./mock-codex.mjs', import.meta.url))
   const open = plugin.Runtime.prototype.open
   // This script runs in its own Node process. Replace the launch function
@@ -37,6 +41,7 @@ const host = await ctx.plugin(LlmRuntime)
 const compaction = await ctx.plugin(BasicCompactionEngine, { auto: false })
 const provider = plugin.PROVIDER
 const llm = ctx.get('llm')
+if (offline) copyFileSync(new URL('../../dsh-gpt-yulia.local.example.json', import.meta.url), settingsFile, constants.COPYFILE_EXCL)
 try {
   for (let i = 0; i < 2; i++) {
     let installed = await ctx.plugin(plugin)
@@ -52,6 +57,18 @@ try {
       }))
       assert.equal((await response.json()).ok, true)
       assert.equal(selected.config.model, model)
+      if (offline) {
+        assert.equal(selected.context.contextWindow, i === 0 ? 115200 : 512000)
+        const contextWindow = i === 0 ? 512000 : null
+        const changed = await network.fetch(new Request('http://localhost' + network.path, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'context', contextWindow }),
+        }))
+        const expected = contextWindow ?? 115200
+        assert.equal((await changed.json()).contextSettings.advertised, expected)
+        assert.equal((await llm.prepareCall({ provider, model })).context.contextWindow, expected)
+        console.log('PASS DSH model context', selected.context.contextWindow, '->', expected)
+      }
       console.log('DSH registered', models.length, 'models (load', i + 1, ')')
       if (i === 0) continue
       const prompt = offline ? 'tool' : 'Call check_dsh once. Reply with only its exact result.'
@@ -122,6 +139,7 @@ try {
   console.log('PASS DSH routes, reload, tool call, assembly, reply, usage and BasicCompactionEngine summary',
     offline ? '(mock Codex)' : '(live Codex)')
 } finally {
+  if (offline) unlinkSync(settingsFile)
   await compaction.dispose()
   await host.dispose()
   close()

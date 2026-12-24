@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-yulia",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "license": "MIT",
   "type": "module",
   "description": "ChatGPT models in DeepSeek Harness via the official Codex app server, with DSH tools, streaming, images and subscription usage.",
@@ -34,7 +34,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/adapter.test.mjs test/client.test.mjs test/proxy-gateway.test.mjs test/mihomo-sidecar.test.mjs test/network.test.mjs test/clash.test.mjs test/codex-home.test.mjs",
+    "test": "node --test test/adapter.test.mjs test/client.test.mjs test/context.test.mjs test/proxy-gateway.test.mjs test/mihomo-sidecar.test.mjs test/network.test.mjs test/clash.test.mjs test/codex-home.test.mjs",
     "test:summary": "node test/real-summary.mjs",
     "test:long": "node test/real-long.mjs",
     "test:soak": "node test/real-soak.mjs",

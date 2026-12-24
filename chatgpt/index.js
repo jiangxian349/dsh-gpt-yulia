@@ -2,7 +2,7 @@ import { settings, launchSpec } from './deployment.js'
 import { ProxyManager } from './proxy/manager.js'
 import { AppServer, cancellable, describe, failure } from './rpc.js'
 import { completedOperations, extractSessionSystemPrompt, fingerprint, imageTarget, isInjectedUserMessage, operationKey, toolCatalog, trailingBatch } from './history.js'
-import { contextLimits, estimateText, historyWindow } from './context.js'
+import { contextLimits, estimateText, historyWindow, modelWindows, validWindow } from './context.js'
 import { Conversation } from './conversation.js'
 import { networkControl } from './network.js'
 
@@ -79,6 +79,7 @@ export class Runtime {
   history = []
   stats = { completed: 0, failed: 0, cancelled: 0, recoveries: 0, toolSteps: 0, tokens: 0 }
   windows = new Map()
+  windowHints = new Map()
   expires = 0
 
   constructor(ctx, config = settings(), launch = launchSpec) {
@@ -128,6 +129,7 @@ export class Runtime {
         this.report = undefined
         for (const key of Object.keys(this.stats)) this.stats[key] = 0
         this.windows.clear()
+        this.windowHints.clear()
       }
     }
     if (method === 'account/rateLimits/updated') this.statusCache = null
@@ -140,6 +142,7 @@ export class Runtime {
       spec.cleanup?.()
       throw failure('ABORTED', '插件已卸载')
     }
+    this.modelCache = spec.modelCache
     const rpc = this.rpc = new AppServer(spec, e => this.event(e), error => {
       this.authenticated = false
       this.expires = 0
@@ -235,15 +238,45 @@ export class Runtime {
       seen.add(cursor)
     } while (cursor)
     if (!catalog.size) throw new Error('Codex 未返回可用模型，请检查 ChatGPT 登录状态。')
+    const hints = await modelWindows(this.modelCache, catalog)
+    this.assertAccount(epoch)
+    signal?.throwIfAborted()
+    this.windowHints = hints
     this.catalog = catalog
     this.expires = Date.now() + MODEL_TTL
     return catalog
   }
 
+  limits(model, maxTokens, messages) {
+    const hint = this.windowHints.get(model)
+    const measured = this.windows.get(model)
+    const limits = contextLimits(this.config, measured, maxTokens, hint)
+    if (measured || !messages) return limits
+    const previous = historyWindow(messages, PROVIDER, model, limits.override)
+    return previous ? contextLimits(this.config, previous, maxTokens, hint) : limits
+  }
+
+  contextSettings() {
+    const { contextWindow, contextWindowMode } = this.config
+    const entries = [...(this.catalog?.values() ?? [])]
+    const primary = entries.find(m => m.isDefault) || entries[0]
+    const model = this.lastContext?.model ?? primary?.model ?? primary?.id
+    const hint = this.windowHints.get(model)
+    const measured = this.windows.get(model)
+    const { advertised, input } = this.limits(model)
+    const maxima = entries.map(m => this.windowHints.get(m.model || m.id)?.maximum)
+    return {
+      mode: contextWindowMode || (contextWindow ? 'ceiling' : 'auto'), contextWindow: contextWindow ?? null,
+      model, advertised, input, measured, maximum: hint?.maximum,
+      catalogMaximum: maxima.length && maxima.every(validWindow) ? Math.max(...maxima) : undefined,
+      source: measured ? 'reported' : hint ? 'catalog' : 'estimate',
+    }
+  }
+
   diagnostics() {
     const sessions = [...this.sessions.values()]
     return {
-      route: this.proxy.routeInfo(), sampledAt: Date.now(),
+      route: this.proxy.routeInfo(), sampledAt: Date.now(), contextSettings: this.contextSettings(),
       runtime: {
         connected: Boolean(this.rpc && !this.rpc.closed && !this.opening),
         checking: this.switching ? 'switch' : this.opening ? 'start' : this.readingAccount ? 'account' :
@@ -428,12 +461,13 @@ export class Runtime {
     })
   }
 
-  async create(rpc, model, signature, system, tools, signal, budget) {
+  async create(rpc, model, signature, system, tools, signal, budget, override) {
     const { specs, names } = toolCatalog(tools)
     const overhead = estimateText(system) + estimateText(INSTRUCTIONS) + estimateText(JSON.stringify(specs)) + 128
     if (overhead >= budget) throw failure('CONTEXT_WINDOW_EXCEEDED', '系统指令和工具定义超出可用上下文，已停止发送。')
     const opening = rpc.request('thread/start', {
       model, modelProvider: 'openai', ephemeral: true, environments: [],
+      ...(override ? { config: { model_context_window: override } } : {}),
       isolatedDynamicTools: true, dynamicTools: specs, baseInstructions: INSTRUCTIONS,
       developerInstructions: system || 'Follow the user request using the available DSH tools.',
     })
@@ -446,7 +480,10 @@ export class Runtime {
       rpc.unsubscribe(threadId)
       throw failure('INVALID_REQUEST', 'Codex 未确认工具隔离或所选模型，请更新 Codex 并刷新模型列表。')
     }
-    const session = new Conversation(rpc, threadId, signature, names, this.config.timeout, n => this.windows.set(model, n))
+    const session = new Conversation(rpc, threadId, signature, names, this.config.timeout, n => {
+      if (validWindow(n)) this.windows.set(model, n)
+    })
+    session.windowConfig = { model, override }
     session.occupied = overhead
     return session
   }
@@ -468,7 +505,7 @@ export class Runtime {
       try {
         if (this.stopped || signal?.aborted) throw failure('ABORTED', '请求已取消')
         this.assertAccount(epoch)
-        session = await this.create(rpc, model, signature, system, tools, signal, budget)
+        session = await this.create(rpc, model, signature, system, tools, signal, budget, request.override)
       } finally {
         this.creating--
       }
@@ -498,7 +535,7 @@ export class Runtime {
     session.lastUsed = Date.now()
     this.lastContext = {
       model, purpose, occupied: session.occupied, budget, measured: this.windows.get(model),
-      advertised: contextLimits(this.config, this.windows.get(model) || request.window).advertised,
+      advertised: request.advertised,
     }
     return kind
   }
@@ -513,13 +550,15 @@ export class Runtime {
       if (!acquired) throw failure('INVALID_REQUEST', '当前 ChatGPT 会话正在生成，请稍后再试。')
       signal?.throwIfAborted()
       const { system, restMessages: messages } = extractSessionSystemPrompt(options.system, options.messages)
-      const window = this.windows.get(model) || historyWindow(messages, PROVIDER, model)
-      const budget = contextLimits(this.config, window, options.maxTokens).input
+      const { input: budget, advertised, override: requested } = this.limits(model, options.maxTokens, messages)
       const tools = purpose === 'compaction' ? [] : options.tools ?? []
-      const signature = fingerprint([model, system, tools, reasoningEffort])
       const batch = trailingBatch(messages)
       const current = this.sessions.get(key)
       const pending = current?.calls
+      // A background catalog refresh can change the effective percentage.
+      // A tool result must still reach the thread that requested it.
+      const override = pending?.size && current.windowConfig?.model === model ? current.windowConfig.override : requested
+      const signature = fingerprint([model, system, tools, reasoningEffort, override])
       if (pending?.size && !batch.calls.length && !batch.results.length &&
           current.prefix === fingerprint(messages.slice(0, current.length)) &&
           !messages.slice(current.length).some(m => m.role === 'user' && !isInjectedUserMessage(m))) {
@@ -538,7 +577,7 @@ export class Runtime {
         }
       }
       const state = { emitted: false }
-      const request = { messages, system, signature, tools, budget, window }
+      const request = { messages, system, signature, tools, budget, advertised, override }
       const afterTool = Boolean(pending?.size || batch.results.length || batch.calls.length)
       let kind, recovery
       for (let attempt = 0; ; attempt++) {
@@ -568,7 +607,8 @@ export class Runtime {
       if (kind === 'tool-calls') this.stats.toolSteps++
       else this.stats.completed++
       const codexWindow = this.windows.get(model)
-      yield { type: 'finish', reason: { kind }, ...(codexWindow ? { replayState: { response: { codexWindow } } } : {}) }
+      const response = { codexWindow, ...(override ? { codexWindowOverride: override } : {}) }
+      yield { type: 'finish', reason: { kind }, ...(codexWindow ? { replayState: { response } } : {}) }
     } catch (error) {
       const problem = describe(signal?.aborted ? failure('ABORTED', '请求已取消') : error)
       if (problem.code === 'ABORTED') this.stats.cancelled++
@@ -655,7 +695,7 @@ export function createAdapter(runtime) {
       const defaultEffort = efforts.find(e => e.id === entry.defaultReasoningEffort)?.id
       return {
         ...modelInfo(entry), provider,
-        context: { contextWindow: contextLimits(runtime.config, runtime.windows.get(model)).advertised },
+        context: { contextWindow: runtime.limits(model).advertised },
         ...(efforts.length ? { reasoning: { efforts, defaultEffort } } : {}),
       }
     },

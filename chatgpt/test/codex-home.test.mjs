@@ -70,6 +70,7 @@ test('a proxy in .env creates private per-child links, including auth locks, for
   const second = await spec('direct')
   const dir = first.env.CODEX_HOME
   assert.equal(dirname(dir), home)
+  assert.equal(first.modelCache, join(dir, 'models_cache.json'))
   assert.notEqual(dir, second.env.CODEX_HOME)
   assert.equal(existsSync(join(dir, '.env')), false)
   for (const name of ['auth.json', 'auth.lock', 'auth.json.lock', 'config.toml']) {
