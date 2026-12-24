@@ -1,20 +1,7 @@
 import { failure } from './rpc.js'
 
-// Request a verifiable envelope only on DSH's tool-free compaction route.
-// Never expose partial JSON, progress, or an error banner to the DSH assembler.
-const sections = {
-  progress: 'User goal, completed work and decisions. Use the conversation language.',
-  context: 'Important constraints, preferences and facts to preserve.',
-  nextSteps: 'Outstanding work, or explicitly state that nothing remains.',
-  references: 'Critical data and references. Empty if none.',
-}
-export const summarySchema = {
-  type: 'object',
-  properties: Object.fromEntries(Object.entries(sections).map(([key, description]) => [key, { type: 'string', description }])),
-  required: Object.keys(sections),
-  additionalProperties: false,
-}
-
+// DSH supplies the compaction prompt and owns the checkpoint format. Buffer
+// only to keep a failed or incomplete turn out of its durable history.
 function reject(reason) {
   throw failure('INVALID_REQUEST', '压缩已停止，保留原上下文。' + reason)
 }
@@ -40,16 +27,14 @@ function checkSection(value) {
 
 export function validatedSummary(item) {
   if (!item || (item.phase != null && item.phase !== 'final_answer')) reject('未收到最终摘要。')
-  const raw = String(item.text || '').trim()
-  if (!raw.startsWith('{')) checkSection(raw)
-  let data
-  try { data = JSON.parse(raw) } catch { reject('摘要格式不完整。') }
-  if (!data || Object.keys(data).length !== summarySchema.required.length) reject('摘要字段不完整。')
-  const parts = summarySchema.required.map(key => {
-    if (typeof data[key] !== 'string') reject('摘要字段缺失。')
-    const value = checkSection(data[key])
-    if (!value && key !== 'references') reject('摘要缺少进度、约束或下一步。')
-    return value
-  })
-  return parts.filter(Boolean).join('\n\n')
+  const text = checkSection(String(item.text ?? ''))
+  if (!text) reject('未收到摘要内容。')
+  // A truncated JSON object may arrive from older or custom summarizers.
+  // Plain text and Markdown are the default DSH format.
+  if (/^\{\s*"[^"]+"\s*:/.test(text)) {
+    let parsed
+    try { parsed = JSON.parse(text) } catch { reject('收到不完整的 JSON 摘要。') }
+    for (const value of Object.values(parsed)) if (typeof value === 'string') checkSection(value)
+  }
+  return text
 }

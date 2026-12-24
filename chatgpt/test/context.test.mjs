@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { contextLimits, historyWindow, modelWindows } from '../context.js'
+import { MAX_WINDOW, contextLimits, historyWindow, modelWindows } from '../context.js'
 import { settings } from '../deployment.js'
 import { createAdapter, PROVIDER, Runtime } from '../index.js'
 import { networkControl } from '../network.js'
@@ -165,8 +165,8 @@ test('a newly lowered model maximum constrains previous handles even when the sa
 
 test('cached capacity uses only numeric metadata for exact catalog models, with safe fallbacks', async t => {
   const { modelCache, rt, resolve } = fixture(t)
-  assert.equal(await resolve(), 232560)
-  assert.equal(await resolve('gpt-other'), 342000)
+  assert.equal(await resolve(), 258400)
+  assert.equal(await resolve('gpt-other'), 380000)
   assert.deepEqual(rt.windowHints.get(model), hint)
   assert.equal(rt.windowHints.has('not-in-catalog'), false)
   const info = await rt.status(false)
@@ -177,19 +177,19 @@ test('cached capacity uses only numeric metadata for exact catalog models, with 
     assert.equal((await modelWindows(modelCache, rt.catalog)).size, 0)
   }
   await rt.models(true)
-  assert.equal(await resolve(), 115200)
+  assert.equal(await resolve(), 128000)
   rt.event({ method: 'account/updated', params: {} })
   assert.equal(rt.windowHints.size, 0)
 })
 
 test('manual settings account for the model percentage once, bound input, and respect observed limits', () => {
   assert.deepEqual(contextLimits(manual(512000), undefined, undefined, hint),
-    { advertised: 512000, input: 495616, override: 538948 })
+    { advertised: 512000, input: 512000, override: 538948 })
   assert.equal(contextLimits(manual(800000), 450000, undefined, hint).advertised, 450000)
   assert.equal(contextLimits(manual(999999), undefined, undefined, hint).override, 872000)
   assert.equal(contextLimits(manual(999999), undefined, undefined, hint).advertised, 828400)
   assert.equal(contextLimits(manual(128000), undefined, 31000, hint).input, 97000)
-  assert.equal(contextLimits({ contextWindow: 800000 }, undefined, undefined, hint).advertised, 232560)
+  assert.equal(contextLimits({ contextWindow: 800000 }, undefined, undefined, hint).advertised, 258400)
   for (const n of [64000, 128000, 256000, 272000, 512000, 732481, 800000, 828400]) {
     const { override, advertised } = contextLimits(manual(n), undefined, undefined, hint)
     assert.equal(Math.floor(override * 95 / 100), n)
@@ -211,7 +211,7 @@ test('the setting survives reload, preserves unrelated settings, and clears both
   assert.equal(await resolve('gpt-other'), 380000)
   assert.equal(await resolve(), 512000)
   assert.equal((await save(null)).contextSettings.mode, 'auto')
-  assert.equal(await resolve(), 232560)
+  assert.equal(await resolve(), 258400)
   assert.deepEqual(read(), extras)
   assert.equal(reload().contextWindow, undefined)
 })
@@ -245,7 +245,7 @@ test('changing the window recreates the thread on the next request with DSH hist
     return request(method, params, ...rest)
   }
   const messages = [user('original question')]
-  for (const [target, expected, observed] of [[undefined,232560,258400],[512000,512000,512000],[null,232560,258400]]) {
+  for (const [target, expected, observed] of [[undefined,258400,258400],[512000,512000,512000],[null,258400,258400]]) {
     if (target !== undefined) await save(target)
     assert.equal(await resolve(), expected)
     const { blocks, replayState, reason } = await run(messages)
@@ -253,10 +253,12 @@ test('changing the window recreates the thread on the next request with DSH hist
     assert.equal(replayState.response.codexWindow, observed)
     assert.equal(await resolve(), expected)
     assert.equal(rt.rpc, server)
-    assert.match(JSON.parse(blocks.find(b => b.type === 'text').text).input[0].text, /original question/)
+    const sent = JSON.parse(blocks.find(b => b.type === 'text').text)
+    assert.equal(target === undefined ? sent.input[0].text : sent.history[0].content[0].text, 'original question')
     messages.push({ role: 'assistant', source: { provider: PROVIDER, model, replayState }, content: blocks }, user('continue'))
   }
-  assert.deepEqual(settings, [undefined, { model_context_window: 538948 }, undefined])
+  assert.deepEqual(settings.map(s => s.model_context_window), [undefined, 538948, undefined])
+  assert.ok(settings.every(s => s.model_auto_compact_token_limit === MAX_WINDOW))
   assert.equal(historyWindow(messages, PROVIDER, model, 538948), 512000)
   assert.equal(historyWindow(messages, PROVIDER, model), 258400)
   assert.equal(historyWindow(messages, PROVIDER, model, 123456), undefined)
@@ -292,4 +294,39 @@ test('window edits cannot break the pending tool result in a live thread', async
   await rt.models(true)
   await save(512000)
   assert.equal(await resolve(), 512000)
+})
+
+test('DSH message estimates and explicit output reserve govern adapter pressure, including replay', async t => {
+  const { rt, run } = fixture(t, manual(128000))
+  const observed = []
+  const meter = { estimateMessage(msg) {
+    observed.push(msg.role)
+    return msg.content[0].text === 'expensive' ? 120000 : 1
+  } }
+  rt.ctx.get = key => key === 'tokenMeter' ? meter : undefined
+  const messages = [user('normal'), { role: 'assistant', content: [{ type: 'text', text: 'answer' }] }, user('expensive')]
+  const good = await run(messages, { system: 'head', maxTokens: 7000 })
+  assert.equal(good.reason.kind, 'stop')
+  assert.deepEqual(observed, ['system', 'user', 'assistant', 'user'])
+  assert.equal(rt.lastContext.budget, 121000)
+  const bad = await run(messages, { system: 'head', maxTokens: 8000 })
+  assert.equal(bad.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(rt.sessions.size, 0)
+})
+
+test('compaction hints follow the installed host and exact provider/model overrides without changing them', async t => {
+  const { rt, resolve } = fixture(t)
+  const config = { auto: true, headroomTokens: 65536, thresholdRatio: 0.8, retainRatio: 0.16, modelPolicies: [
+    { provider: 'other', model, headroomTokens: 512 },
+    { provider: PROVIDER, model: 'gpt-other', headroomTokens: 4096, retainTokens: 1000 },
+  ] }
+  const saved = structuredClone(config)
+  rt.ctx.get = name => name === 'compaction' ? { config } : undefined
+  await resolve()
+  const { byModel } = rt.contextSettings()
+  assert.deepEqual(byModel[model].compaction, { headroom: 65536, ratio: 0.8, fraction: 0.16 })
+  assert.deepEqual(byModel['gpt-other'].compaction, { headroom: 4096, ratio: 0.8, retain: 1000 })
+  assert.deepEqual(config, saved)
+  config.auto = false
+  assert.equal(rt.contextSettings().compaction, undefined)
 })

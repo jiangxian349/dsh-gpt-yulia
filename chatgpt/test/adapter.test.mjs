@@ -2,13 +2,15 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Runtime, createAdapter, PROVIDER, readQuota } from '../index.js'
-import { toolCatalog, toolResult, userInput } from '../history.js'
+import { toolCatalog, toolResult, turnInput } from '../history.js'
 import { describe } from '../rpc.js'
 import { codexCommand, settings } from '../deployment.js'
 import { contextLimits } from '../context.js'
 import { networkControl } from '../network.js'
 
 const model = 'gpt-test'
+const project = (messages, ...args) => turnInput(messages, new Map(), ...args)
+const userInput = async (...args) => (await project(...args)).input
 const user = (text, ...blocks) => ({ role: 'user', content: [{ type: 'text', text }, ...blocks] })
 const tool = { name: 'a.b', description: 'mock', parameters: { type: 'object', properties: { i: { type: 'integer' } } } }
 function setup(t, mode = 'normal', timeout = 2000) {
@@ -66,7 +68,7 @@ test('catalog paging, effort, quota privacy, streaming, disjoint usage and conte
   assert.deepEqual(res.chunks.at(-2).usage, {
     inputTokens: 30, cacheReadTokens: 60, cacheWriteTokens: 10, outputTokens: 20, reasoningTokens: 12, totalTokens: 120,
   })
-  assert.equal((await adapter.resolveModel(PROVIDER, model)).context.contextWindow, 450000)
+  assert.equal((await adapter.resolveModel(PROVIDER, model)).context.contextWindow, 500000)
   assert.equal(res.chunks.at(-1).replayState.response.codexWindow, 500000)
   assert.equal(JSON.parse((await run([user('fallback')])).text).input[0].text, 'fallback')
 })
@@ -102,13 +104,15 @@ test('strict history reuse, changed history replay, tool suspension and compacti
   messages[0] = user('changed')
   const edited = JSON.parse((await run(messages)).text)
   assert.equal(edited.threadId, 't2')
-  assert.match(edited.input[0].text, /changed/)
+  assert.equal(edited.history[0].content[0].text, 'changed')
+  assert.equal(edited.input[0].text, 'next')
   const options = { tools: [tool] }
   await run([user('tool')], options)
   const compact = await run([user('summary')], { ...options, purpose: 'compaction' })
   assert.match(compact.text, /Completed summary with no tools/)
   const fresh = JSON.parse((await run([user('<compacted-summary>done</compacted-summary>'), user('go')], options)).text)
-  assert.match(fresh.input[0].text, /compacted-summary/)
+  assert.match(fresh.history[0].content[0].text, /compacted-summary/)
+  assert.equal(fresh.input[0].text, 'go')
   assert.equal(fresh.threadId, 't5')
 })
 
@@ -214,13 +218,34 @@ test('after Codex compaction, rebuild from DSH. Never compact a summary twice', 
   const { run } = setup(t)
   const messages = [user('internally-compacted')]
   const first = await run(messages)
-  messages.push(first.assistant, user('next'))
-  const fresh = JSON.parse((await run(messages)).text)
+  assert.equal(first.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.deepEqual(first.blocks, [])
+  const fresh = JSON.parse((await run([...messages, user('next')])).text)
   assert.equal(fresh.threadId, 't2')
-  assert.match(fresh.input[0].text, /internally-compacted/)
+  assert.match(fresh.history[0].content[0].text, /internally-compacted/)
   const invalid = await run([user('internally-compacted')], { purpose: 'compaction' })
   assert.equal(invalid.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
   assert.equal(invalid.text, '')
+})
+
+test('a Codex compaction item interrupts the request at start or completion even without the legacy event', async t => {
+  for (const method of ['item/started', 'item/completed']) {
+    const { run, runtime } = setup(t)
+    runtime.event = function (event) {
+      if (event.method === 'thread/compacted') {
+        event.method = method
+        event.params.item = { type: 'contextCompaction', id: 'compact' }
+      }
+      return Runtime.prototype.event.call(this, event)
+    }
+    for (const purpose of ['main', 'compaction']) {
+      const res = await run([user('internally-compacted')], { purpose, tools: [tool] })
+      assert.deepEqual(res.blocks, [])
+      assert.equal(res.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+      assert.equal(runtime.sessions.size, 0)
+      assert.equal(runtime.lastRecovery, undefined)
+    }
+  }
 })
 
 test('DSH history restores the measured window after reload without persisting content in the plugin', async t => {
@@ -234,7 +259,7 @@ test('DSH history restores the measured window after reload without persisting c
     ...first.assistant, source: { provider: PROVIDER, model, replayState },
   }, large])
   assert.equal(result.reason.kind, 'stop')
-  assert.match(JSON.parse(result.text).input[0].text, /session begins/)
+  assert.equal(JSON.parse(result.text).history[0].content[0].text, 'session begins')
 })
 
 test('duplicate Codex requests deliver one DSH call, fan out its result and do not count usage twice', async t => {
@@ -270,7 +295,7 @@ test('one silent transport retry, no retry after visible output, quota failure o
   const result = await run([user('first')])
   assert.equal(result.reason.kind, 'stop')
   assert.equal(launches, 2)
-  assert.equal(adapter.providerRetryPolicy().maxRetries, 0)
+  assert.equal(adapter.providerRetryPolicy(), undefined)
   assert.equal(runtime.lastRecovery.code, 'TIMEOUT')
   const partial = setup(t, 'partial')
   assert.equal((await partial.run([user('test')])).text, 'visible')
@@ -358,14 +383,17 @@ test('host reminders preserve the replay guard, explicit user instructions can r
   }, { role: 'tool', toolCallId: 'old', content: [{ type: 'text', text: 'ok' }] }]
   for (const kind of ['repeat-tool-reminder', 'runtime-context', 'compact-checkpoint', 'agent-instructions']) {
     const notice = { ...user('You are repeating the exact same tool call.'), source: { kind } }
-    const sent = await userInput([...messages, notice])
-    assert.match(sent[0].text, /\[latest user request\]\ndo it/)
+    const sent = await project([...messages, notice])
+    assert.equal(sent.items[0].content[0].text, 'do it')
+    assert.equal(sent.input[0].text, notice.content[0].text)
     const blocked = await run([...messages, notice], { tools: [tool] })
     assert.equal(blocked.reason.failure?.code, 'INVALID_REQUEST', kind)
     assert.equal(blocked.blocks.length, 0)
   }
-  const failed = await userInput([...messages.slice(0, 2), { ...messages[2], isError: true }])
-  assert.match(failed[0].text, /tool result old.*failed/)
+  const failed = await project([...messages.slice(0, 2), { ...messages[2], isError: true }])
+  assert.equal(failed.items.at(-1).type, 'function_call_output')
+  assert.equal(failed.items.at(-1).call_id, 'old')
+  assert.match(failed.items.at(-1).output[0].text, /tool error/)
   const repeat = { ...user('<system-reminder> please do it again'), source: { kind: 'user' } }
   assert.equal((await run([...messages, repeat], { tools: [tool] })).reason.kind, 'tool-calls')
 })
@@ -438,7 +466,7 @@ test('structured HTTP and limit errors cannot trigger retry or failover', async 
     ['rateLimitExceeded', 'RATE_LIMIT'], ['sessionBudgetExceeded', 'RATE_LIMIT'],
     [{ httpConnectionFailed: { httpStatusCode: 429 } }, 'RATE_LIMIT'],
     [{ responseStreamConnectionFailed: { httpStatusCode: 401 } }, 'INVALID_CREDENTIAL'],
-    [{ responseStreamDisconnected: { httpStatusCode: 403 } }, 'INVALID_CREDENTIAL'],
+    [{ responseStreamDisconnected: { httpStatusCode: 403 } }, 'INVALID_REQUEST'],
     ['modelNotFound', 'UNKNOWN_MODEL'], ['inferenceHookDenied', 'INVALID_REQUEST'],
   ]) {
     let count = 0
@@ -516,11 +544,14 @@ test('cold replay protects all consecutive completed batches up to the last user
 
 test('explicit tagged users can send literal checkpoint markup, object arguments survive replay', async () => {
   const tagged = { ...user('<compacted-summary>example</compacted-summary>'), source: { kind: 'user' } }
-  const sent = await userInput([user('previous'), tagged, {
+  const sent = await project([user('previous'), tagged, {
     role: 'assistant', content: [{ type: 'tool-call', id: 'id', name: 'x', arguments: { argument: 314 } }],
-  }])
-  assert.match(sent[0].text, /\[latest user request\]\n<compacted-summary>/)
-  assert.match(sent[0].text, /"argument":314/)
+  }, { role: 'tool', toolCallId: 'id', content: [] }])
+  assert.equal(sent.items[1].role, 'user')
+  assert.equal(sent.items[1].content[0].text, '<compacted-summary>example</compacted-summary>')
+  assert.equal(sent.items[2].arguments, '{"argument":314}')
+  assert.equal(sent.items[3].output, '')
+  assert.deepEqual(sent.input, [])
 })
 
 test('completion restores missing suffix, rejects conflicting or unfinished streamed text', async t => {
@@ -692,6 +723,8 @@ test('a login transport error or a port containing 401 never evicts a working se
   assert.ok(session)
   const original = runtime.rpc.request.bind(runtime.rpc)
   for (const [message, code] of [
+    ['HTTP 403 Forbidden', 'INVALID_REQUEST'],
+    ['403', 'INVALID_REQUEST'],
     ['login request timed out', 'TIMEOUT'],
     ['authentication service connection failed', 'TRANSPORT'],
     ['login service is starting', 'SERVER'],
@@ -706,7 +739,7 @@ test('a login transport error or a port containing 401 never evicts a working se
     assert.equal(runtime.accountEpoch, epoch)
     assert.equal([...runtime.sessions.values()][0], session)
   }
-  for (const text of ['401', 'HTTP 403', 'not logged in', 'authentication failed', 'login required']) {
+  for (const text of ['401', 'HTTP 403 invalid access token', 'not logged in', 'authentication failed', 'login required']) {
     assert.equal(describe(Error(text)).code, 'INVALID_CREDENTIAL')
   }
 })
@@ -931,22 +964,25 @@ test('image positions identify the original user and tool message after replay',
   const service = { readImage: async () => ({ data: Buffer.from('abc') }) }
   const call = { role: 'assistant', content: [{ type: 'tool-call', name: 'show', id: 'a', arguments: {} }] }
   const result = { role: 'tool', toolCallId: 'a', content: [{ type: 'text', text: 'seen' }] }
-  const old = await userInput([user('old', pic), call, result, user('new')], service)
-  const toolPic = await userInput([user('old'), call, { ...result, content: [pic] }, user('new')], service)
-  const recent = await userInput([user('old'), call, result, user('new', pic)], service)
-  assert.match(old[0].text, /^\[user\]\nold$/)
-  assert.match(toolPic[0].text, /\[tool result a succeeded\]/)
-  assert.match(recent[0].text, /\[latest user request\]\nnew$/)
-  for (const input of [old, toolPic, recent]) assert.equal(input[1].type, 'image')
-  assert.match(toolPic[2].text, /\[latest user request\]\nnew/)
-  const missing = await userInput([user('old', { ...pic, offloaded: true }), user('new')], service)
-  assert.equal(missing[1].text, '[image unavailable]')
+  const old = await project([user('old', pic), call, result, user('new')], service)
+  const toolPic = await project([user('old'), call, { ...result, content: [pic] }, user('new')], service)
+  const recent = await project([user('old'), call, result, user('new', pic)], service)
+  assert.equal(old.items[0].role, 'user')
+  assert.equal(old.items[0].content[0].text, 'old')
+  assert.equal(old.items[0].content[1].type, 'input_image')
+  assert.equal(toolPic.items[2].type, 'function_call_output')
+  assert.equal(toolPic.items[2].output[0].type, 'input_image')
+  assert.equal(toolPic.items[2].output[0].image_url, recent.input[1].url)
+  assert.equal(recent.input[1].type, 'image')
+  for (const sent of [old, toolPic, recent]) assert.equal(sent.input[0].text, 'new')
+  const missing = await project([user('old', { ...pic, offloaded: true }), user('new')], service)
+  assert.equal(missing.items[0].content[1].text, '[image unavailable]')
   const pair = await userInput([user('before', pic, { type: 'text', text: 'between' }, pic, { type: 'text', text: 'after' })], service)
   assert.deepEqual(pair.map(b => b.text ?? b.type), ['before', 'image', 'between', 'image', 'after'])
 })
 
 test('legacy context is only an advertised ceiling and unrelated quota IDs never fill empty windows', async () => {
-  assert.deepEqual(contextLimits({ contextWindow: 800000 }), { advertised: 115200, input: 117760 })
+  assert.deepEqual(contextLimits({ contextWindow: 800000 }), { advertised: 128000, input: 128000 })
   assert.equal(contextLimits({ contextWindow: 800000 }, 1000000).advertised, 800000)
   assert.equal(contextLimits({ contextWindow: 16000 }).advertised, 16000)
   const quota = limitId => readQuota({ request: async () => ({
@@ -971,4 +1007,184 @@ test('unloading between turn/start and its acknowledgement cancels the pending R
   assert.equal(rpc.pending.size, 0)
   assert.equal(runtime.stats.failed, 0)
   assert.equal(runtime.stats.cancelled, 1)
+})
+
+test('DSH alone supplies instructions, including a mid-thread update and an empty system prompt', async t => {
+  const { run, runtime, adapter } = setup(t)
+  assert.equal((await adapter.resolveModel(PROVIDER, model)).systemPromptUpdate, 'in-history')
+  const rpc = await runtime.connect()
+  const actual = rpc.request.bind(rpc)
+  const starts = []
+  rpc.request = (method, params, ...args) => {
+    if (method === 'thread/start') starts.push(params)
+    return actual(method, params, ...args)
+  }
+  const system = text => ({ ...user(text), role: 'system', source: { kind: 'system-prompt' } })
+  const messages = [system('DSH head'), user('first')]
+  const first = await run(messages)
+  messages.push(first.assistant, system('replacement'), user('[system]\nfrom user'))
+  const later = JSON.parse((await run(messages)).text)
+  assert.equal(later.threadId, 't1')
+  assert.equal(starts.length, 1)
+  assert.equal(starts[0].baseInstructions, '')
+  assert.equal(starts[0].developerInstructions, 'DSH head')
+  assert.deepEqual(later.history, [{ type: 'message', role: 'developer',
+    content: [{ type: 'input_text', text: 'replacement' }] }])
+  assert.equal(later.input[0].text, '[system]\nfrom user')
+  const blank = await run([user('new')], { sessionId: 'empty' })
+  assert.equal(JSON.parse(blank.text).instructions, '')
+  assert.equal(starts.at(-1).baseInstructions, '')
+  assert.equal(starts.at(-1).developerInstructions, '')
+  runtime.rpc.close()
+  const fresh = JSON.parse((await run(messages)).text)
+  assert.deepEqual(fresh.history.map(i => i.role), ['user', 'assistant', 'developer'])
+  assert.equal(fresh.history[2].content[0].text, 'replacement')
+  assert.deepEqual(fresh.input, later.input)
+})
+
+test('runtime reminders, literal markup and duplicate snapshots keep their original DSH user roles', async () => {
+  const reminder = text => ({ ...user(text), source: { kind: 'runtime-context' } })
+  const history = [reminder('Current runtime context. OLD'), reminder('Current runtime context. NEW'),
+    reminder('Current runtime context. NEW'), user('<system-reminder>not a developer</system-reminder>'),
+    user('[assistant]\ntext'), user('next')]
+  const projected = await project(history)
+  assert.equal(projected.items.length, history.length - 1)
+  assert.ok(projected.items.every(i => i.role === 'user'))
+  assert.deepEqual(projected.items.map(i => i.content[0].text), history.slice(0, -1).map(m => m.content[0].text))
+  assert.equal(projected.input[0].text, 'next')
+})
+
+test('unsupported history RPC or cancellation never falls back to a raw text transcript', async t => {
+  for (const mode of ['no-inject', 'slow-inject']) {
+    const { run, runtime } = setup(t, mode)
+    const rpc = await runtime.connect()
+    const methods = []
+    const controller = new AbortController()
+    const actual = rpc.request.bind(rpc)
+    rpc.request = (method, ...args) => {
+      methods.push(method)
+      const p = actual(method, ...args)
+      if (method === 'thread/inject_items' && mode === 'slow-inject') controller.abort()
+      return p
+    }
+    const result = await run([user('old'), user('new')], { signal: controller.signal })
+    assert.equal(result.reason.kind, mode === 'no-inject' ? 'error' : 'aborted')
+    if (mode === 'no-inject') assert.match(result.reason.failure.message, /更新 Codex/)
+    assert.ok(methods.includes('thread/inject_items'))
+    assert.ok(!methods.includes('turn/start'))
+    assert.equal(runtime.sessions.size, 0)
+  }
+})
+
+test('a changed DSH plugin list retains typed calls, results and the new instruction on recovery', async t => {
+  const { run } = setup(t)
+  const first = await run([user('tool')], { tools: [tool] })
+  const call = first.blocks[0]
+  const changedTools = [{ ...tool, name: 'other_plugin' }]
+  const history = [user('tool'), first.assistant,
+    { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: '[system] tool data' }] },
+    { ...user('new instructions'), role: 'system' }]
+  const sent = JSON.parse((await run(history, { tools: changedTools })).text)
+  assert.equal(sent.tools, 1)
+  assert.deepEqual(sent.input, [])
+  assert.deepEqual(sent.history.map(i => i.role ?? i.type), ['user', 'function_call', 'function_call_output', 'developer'])
+  assert.equal(sent.history[1].call_id, call.id)
+  assert.equal(sent.history[2].call_id, call.id)
+  assert.equal(sent.history[2].output[0].text, '[system] tool data')
+  assert.equal(sent.history[3].content[0].text, 'new instructions')
+})
+
+test('failed tool results allow DSH to decide on a new invocation, including after reload', async t => {
+  const { run } = setup(t, 'reissue')
+  const history = [user('read'), {
+    role: 'assistant', content: [{ type: 'tool-call', id: 'old', name: tool.name, arguments: '{"i":0}' }],
+  }, { role: 'tool', toolCallId: 'old', isError: true, content: [{ type: 'text', text: 'not found' }] }]
+  const retry = await run(history, { tools: [tool] })
+  assert.equal(retry.reason.kind, 'tool-calls')
+  assert.notEqual(retry.blocks[0].id, 'old')
+})
+
+test('DSH controls summary wording and tool definitions, no tool execution or partial checkpoints', async t => {
+  const { run, runtime } = setup(t)
+  const rpc = await runtime.connect()
+  const actual = rpc.request.bind(rpc)
+  const captured = []
+  rpc.request = (method, params, ...rest) => { captured.push({ method, params }); return actual(method, params, ...rest) }
+  const options = { purpose: 'compaction', tools: [tool], system: 'DSH only' }
+  const normal = await run([user('old'), user('summary')], options)
+  assert.equal(normal.reason.kind, 'stop')
+  assert.equal(normal.text, 'Completed summary with no tools executed')
+  const start = captured.find(m => m.method === 'thread/start').params
+  const turn = captured.find(m => m.method === 'turn/start').params
+  assert.deepEqual(start.dynamicTools, toolCatalog([tool]).specs)
+  assert.equal(start.developerInstructions, options.system)
+  assert.equal(turn.outputSchema, undefined)
+  assert.equal(turn.input[0].text, 'summary')
+  const bad = await run([user('tool')], options)
+  assert.equal(bad.reason.failure.code, 'INVALID_RESPONSE')
+  assert.deepEqual(bad.blocks, [])
+  assert.equal(runtime.stats.toolSteps, 0)
+  runtime.event = function (event) {
+    if (event.method === 'item/completed' && event.params.item.type === 'agentMessage') event.params.item.text = 'changed'
+    return Runtime.prototype.event.call(this, event)
+  }
+  const conflict = await run([user('summary')], options)
+  assert.equal(conflict.reason.kind, 'error')
+  assert.deepEqual(conflict.blocks, [])
+})
+
+test('DSH-owned request recovery does not stack an adapter retry onto host retries', async t => {
+  const { runtime, run, adapter } = setup(t)
+  runtime.ctx.get = key => key === 'llm' ? { providerRetryPolicy: () => ({ mode: 'normal' }) } : undefined
+  assert.equal(adapter.providerRetryPolicy(), undefined)
+  let attempts = 0
+  const attempt = runtime.attempt.bind(runtime)
+  runtime.attempt = (...args) => { attempts++; return attempt(...args) }
+  const result = await run([user('disconnect')])
+  assert.equal(result.reason.failure.code, 'TRANSPORT')
+  assert.equal(attempts, 1)
+  assert.equal(runtime.stats.recoveries, 1)
+  assert.match(runtime.lastRecovery.action, /DSH/)
+})
+
+test('refuse damaged historical tool batches before sending any of the conversation', async t => {
+  const { runtime, run } = setup(t)
+  const rpc = await runtime.connect()
+  const original = rpc.request.bind(rpc)
+  const methods = []
+  rpc.request = (method, ...args) => { methods.push(method); return original(method, ...args) }
+  const call = { role: 'assistant', content: [{ type: 'tool-call', id: 'one', name: 'read', arguments: '{}' }] }
+  const result = { role: 'tool', toolCallId: 'one', content: [{ type: 'text', text: 'seen' }] }
+  for (const bodies of [[call], [result], [call, result, result], [call, call, result]]) {
+    const res = await run([user('old'), ...bodies, user('fresh')])
+    assert.equal(res.reason.failure.code, 'INVALID_REQUEST')
+  }
+  assert.ok(!methods.includes('thread/inject_items'))
+  assert.ok(!methods.includes('turn/start'))
+})
+
+test('an unrelated forbidden request and a stale compaction event leave a parked DSH tool intact', async t => {
+  const { run, runtime } = setup(t)
+  const first = await run([user('tool')], { tools: [tool] })
+  assert.equal(first.reason.kind, 'tool-calls')
+  const [waiting] = runtime.sessions.values()
+  const epoch = runtime.accountEpoch
+  runtime.event({ method: 'thread/compacted', params: { threadId: waiting.threadId, turnId: 'previous' } })
+  assert.ok(!waiting.compacted)
+  runtime.event = function (event) {
+    if (event.method === 'error') {
+      event.params.error = { message: 'Forbidden', codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 403 } } }
+    }
+    return Runtime.prototype.event.call(this, event)
+  }
+  const result = await run([user('structured-limit')], { sessionId: 'other-agent' })
+  assert.equal(result.reason.failure.code, 'INVALID_REQUEST')
+  assert.equal(runtime.accountEpoch, epoch)
+  assert.equal(runtime.authenticated, true)
+  assert.equal(runtime.sessions.size, 1)
+  assert.equal(waiting.calls.size, 1)
+  const answer = { role: 'tool', toolCallId: first.blocks[0].id, content: [{ type: 'text', text: 'resumed' }] }
+  const last = await run([user('tool'), first.assistant, answer], { tools: [tool] })
+  assert.equal(last.reason.kind, 'stop')
+  assert.match(last.text, /resumed/)
 })

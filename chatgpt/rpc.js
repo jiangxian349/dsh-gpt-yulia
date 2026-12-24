@@ -5,6 +5,8 @@ export function failure(code, message) {
   return Object.assign(new Error(message), { code })
 }
 
+const rejectedLogin = /\b(?:401|unauthorized|unauthenticated)\b|not logged in|not authenticated|(?:invalid|expired) (?:access )?token|token (?:has )?expired/i
+
 export function turnFailure(error) {
   const info = error?.codexErrorInfo ?? error?.data?.codexErrorInfo
   const kind = typeof info === 'string' ? info : Object.keys(info || {})[0]
@@ -14,7 +16,10 @@ export function turnFailure(error) {
   if (status === 429 || ['rateLimitExceeded', 'usageLimitExceeded', 'sessionBudgetExceeded',
     'apiKeySpendLimitExceeded', 'projectSpendLimitExceeded', 'organizationSpendLimitExceeded',
     'gatewaySpendLimitExceeded'].includes(kind)) return failure('RATE_LIMIT', message)
-  if (status === 401 || status === 403 || kind === 'unauthorized') return failure('INVALID_CREDENTIAL', message)
+  if (status === 401 || kind === 'unauthorized' || (status === 403 && rejectedLogin.test(message))) {
+    return failure('INVALID_CREDENTIAL', message)
+  }
+  if (error?.code === -32601) return failure('METHOD_NOT_FOUND', message)
   if (kind === 'modelNotFound') return failure('UNKNOWN_MODEL', message)
   if ((status >= 400 && status < 500 && status !== 408) ||
     ['invalidRequest', 'badRequest', 'cyberPolicy', 'bioPolicy', 'inferenceHookDenied', 'misalignmentPolicyViolation',
@@ -37,10 +42,11 @@ export function describe(error) {
   else if (/\b429\b|too many requests|(?:rate.?limit|usage.?limit|quota).{0,24}(?:exceeded|exhausted|reached)|rate.limited/i.test(message)) code = 'RATE_LIMIT'
   // Only an actual rejection should tear down authenticated sessions. A
   // login endpoint can time out, and a local port can contain "401".
-  else if (/\b(?:401|403|unauthorized|forbidden)\b|not logged in|unauthenticated/i.test(message)) code = 'INVALID_CREDENTIAL'
+  else if (rejectedLogin.test(message)) code = 'INVALID_CREDENTIAL'
+  else if (/\b(?:403|forbidden)\b/i.test(message)) code = 'INVALID_REQUEST'
   else if (/timed out|timeout/i.test(message)) code = 'TIMEOUT'
   else if (/network|connection|disconnect|socket|stream closed|fetch failed|error sending request|EPIPE|ECONNRESET|ECONNREFUSED|ENOTFOUND|thread not found|unknown thread|\b50[234]\b/i.test(message)) code = 'TRANSPORT'
-  else if (/(?:login|authentication) (?:is )?(?:failed|required|expired)|not authenticated|codex login|(?:invalid|expired) (?:access )?token|token (?:has )?expired/i.test(message)) code = 'INVALID_CREDENTIAL'
+  else if (/(?:login|authentication) (?:is )?(?:failed|required|expired)|codex login/i.test(message)) code = 'INVALID_CREDENTIAL'
   else if (/rate.limit|usage.limit|quota/i.test(message)) code = 'RATE_LIMIT'
   else if (/model.*(?:unknown|not found|not supported)/i.test(message)) code = 'UNKNOWN_MODEL'
   else if (/invalid param|invalid request/i.test(message)) code = 'INVALID_REQUEST'
@@ -98,7 +104,7 @@ export class AppServer {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.2.4' },
+      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.3.0' },
       capabilities: { experimentalApi: true },
     }, 8000)
     this.send({ method: 'initialized' })

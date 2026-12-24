@@ -448,7 +448,8 @@ test('context panel saves presets, validates a custom value, supports Enter and 
 
 test('context follows the main session model immediately, preserving drafts without querying the server', async t => {
   const primary = { model: 'gpt-a', advertised: 512000, maximum: 828400, measured: 512000 }
-  const other = { model: 'gpt-b', advertised: 380000, maximum: 380000 }
+  const other = { model: 'gpt-b', advertised: 380000, maximum: 380000,
+    compaction: { headroom: 65536, ratio: 0.8, fraction: 0.16 } }
   const byModel = { 'gpt-a': primary, 'gpt-b': other }
   let current = { provider: 'chatgpt-yulia', model: 'gpt-b' }
   let active = 'main'
@@ -480,6 +481,17 @@ test('context follows the main session model immediately, preserving drafts with
   await ui.flush()
   assert.match(summary(), /手动.*380,000.*gpt-b/)
   assert.equal(ui.find('aria-label', '自定义上下文窗口').props.value, '640K')
+  current = { ...current, model: 'gpt-a' }
+  await ui.flush()
+  const select = () => ui.find('aria-label', '上下文窗口')
+  assert.ok(ui.find('value', '64000', select()))
+  select().props.onChange({ target: { value: '64000' } })
+  await ui.flush()
+  current = { ...current, model: 'gpt-b' }
+  await ui.flush()
+  assert.equal(select().props.value, 'custom')
+  assert.equal(ui.find('aria-label', '自定义上下文窗口').props.value, '64000')
+  assert.match(summary(), /不足以满足 DSH 自动压缩策略/)
   assert.deepEqual(ui.actions.map(a => a.action), ['read'])
 })
 
@@ -503,4 +515,28 @@ test('the context panel keeps an unsaved draft after a rejected edit and explain
   assert.equal(select().props.value, '512000')
   assert.match(ui.text(), /旧版上限 · 115,200/)
   assert.equal(ui.actions.filter(a => a.action === 'context').length, 1)
+})
+
+test('the active DSH compression policy filters presets and warns without rewriting custom windows', async t => {
+  const contextSettings = { mode: 'manual', contextWindow: 64000, advertised: 64000, model: 'test',
+    compaction: { headroom: 65536, ratio: 0.8, fraction: 0.16 } }
+  const ui = await mount(t, route => route === 'network' ? { ok: true, mode: 'inherit', contextSettings }
+    : { ok: true, models: [] })
+  await ui.expand('context')
+  const choices = ui.find('aria-label', '上下文窗口')
+  assert.equal(choices.props.value, 'custom')
+  assert.ok(!ui.find('value', '64000', choices))
+  assert.ok(ui.find('value', '128000', choices))
+  assert.match(ui.text(), /DSH 自动压缩策略.*65,536/)
+  assert.equal(ui.find('aria-label', '自定义上下文窗口').props.value, '64000')
+  choices.props.onChange({ target: { value: '128000' } })
+  await ui.flush()
+  assert.doesNotMatch(ui.text(), /不足以满足/)
+  assert.ok(!ui.actions.some(a => a.action === 'context'))
+  const smaller = { ...contextSettings, compaction: { headroom: 4096, ratio: 0.8, retain: 1024 } }
+  const second = await mount(t, route => route === 'network'
+    ? { ok: true, mode: 'inherit', contextSettings: smaller } : { ok: true, models: [] })
+  await second.expand('context')
+  assert.equal(second.find('aria-label', '上下文窗口').props.value, '64000')
+  assert.doesNotMatch(second.text(), /不足以满足/)
 })

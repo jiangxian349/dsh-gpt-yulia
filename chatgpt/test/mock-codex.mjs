@@ -61,14 +61,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.equal(p.isolatedDynamicTools, true)
     assert.equal(p.modelProvider, 'openai')
     const key = 't' + ++count
-    sessions.set(key, p)
+    assert.equal(p.baseInstructions, '')
+    assert.equal(typeof p.developerInstructions, 'string')
+    sessions.set(key, { ...p, history: [] })
     reply({ thread: { id: key }, model: p.model, modelProvider: p.modelProvider, isolatedDynamicTools: mode !== 'old' })
+  } else if (method === 'thread/inject_items') {
+    if (mode === 'no-inject') { send({ id, error: { code: -32601, message: 'Not implemented' } }); continue }
+    if (mode === 'slow-inject') continue
+    sessions.get(p.threadId).history.push(...p.items)
+    reply({})
   } else if (method === 'thread/unsubscribe') {
     sessions.delete(p.threadId)
     reply({})
   } else if (method === 'turn/start') {
     const threadId = p.threadId
     const session = sessions.get(threadId)
+    assert.equal(p.outputSchema, undefined)
     const turnId = String(++turns)
     const input = p.input.filter(i => i.type === 'text').map(i => i.text).join('')
     reply({ turn: { id: turnId } })
@@ -113,7 +121,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (input === 'disconnect') process.exit(0)
     if (input === 'quota') {
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: { message: '429 rate limit' } } } })
-    } else if (input === 'tool' || input.endsWith('[latest user request]\ntool') || input === 'parallel' || mode === 'reissue') {
+    } else if (input === 'tool' || input === 'parallel' || mode === 'reissue') {
       const calls = input === 'parallel' || mode === 'duplicate' ? 2 : 1
       if (mode === 'duplicate') {
         for (let i = 0; i < 2; i++) send({ method: 'thread/tokenUsage/updated', params: {
@@ -133,11 +141,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       process.stdout.write(buffer)
     } else {
       const text = input === 'empty' ? '' : JSON.stringify({
-        threadId, effort: p.effort, instructions: session.developerInstructions, tools: session.dynamicTools.length, input: p.input,
+        threadId, effort: p.effort, instructions: session.developerInstructions, tools: session.dynamicTools.length,
+        history: session.history.splice(0), input: p.input,
       })
-      if (p.outputSchema && text) {
-        assert.equal(session.dynamicTools.length, 0)
-        respond(threadId, turnId, JSON.stringify({ progress: 'Completed summary with no tools', context: 'test', nextSteps: 'none', references: '' }))
+      if (input === 'summary' || input.startsWith('You are performing a CONTEXT CHECKPOINT COMPACTION.')) {
+        respond(threadId, turnId, 'Completed summary with no tools executed')
       }
       else if (input === 'delayed') setTimeout(() => respond(threadId, turnId, text), 90)
       else respond(threadId, turnId, text)

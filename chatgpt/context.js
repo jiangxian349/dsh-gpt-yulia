@@ -42,10 +42,25 @@ export function contextLimits(config, reported, maxTokens, hint) {
     : measured ?? hint?.effective ?? DEFAULT_WINDOW
   // Preserve the old ceiling-only setting for existing installations.
   const ceiling = valid(config.contextWindow) ? config.contextWindow : Infinity
-  const advertised = manual ? physical : Math.max(1, Math.min(ceiling, Math.floor(physical * 0.9)))
-  const reserve = Math.min(16_384, Math.ceil(physical * 0.08))
-  const output = valid(maxTokens) ? Math.max(reserve, Math.min(maxTokens, Math.floor(physical / 4))) : reserve
-  return { advertised, input: physical - output, ...(manual ? { override } : {}) }
+  const advertised = Math.min(physical, ceiling)
+  // DSH owns pressure, retention and compaction. Never discount its window a
+  // second time or reserve an invented completion budget.
+  const input = Math.max(0, advertised - (valid(maxTokens) ? maxTokens : 0))
+  return { advertised, input, ...(manual ? { override } : {}) }
+}
+
+// Expose only the numeric fields needed to flag presets that cannot satisfy
+// the host's active basic-compaction policy. Do not edit that policy.
+export function compactionHint(config, provider, model) {
+  if (!config || config.auto === false) return
+  const policy = config.modelPolicies?.find?.(p => p.provider === provider && p.model === model)
+  const headroom = policy?.headroomTokens ?? config.headroomTokens
+  const ratio = policy?.thresholdRatio ?? config.thresholdRatio
+  const retain = policy?.retainTokens ?? (policy?.retainRatio == null ? config.retainTokens : undefined)
+  const fraction = policy?.retainRatio ?? config.retainRatio
+  if (!Number.isSafeInteger(headroom) || headroom < 0 || !(ratio > 0 && ratio <= 1)) return
+  if (Number.isSafeInteger(retain) && retain >= 0) return { headroom, ratio, retain }
+  if (Number.isFinite(fraction) && fraction >= 0 && fraction < ratio) return { headroom, ratio, fraction }
 }
 
 // Approximation only. Count CJK separately from ASCII and never cut bytes out
@@ -56,9 +71,27 @@ export function estimateText(value) {
   return Math.ceil(units / 3.5)
 }
 
-export function checkBudget(items, budget, used = 0) {
-  const tokens = items.reduce((sum, item) => sum + 4 +
-    (item.type === 'image' || item.type === 'inputImage' ? 1536 : estimateText(item.text || '')), used)
+// Use the installed DSH meter on its own message representation. The host
+// prices tool declarations as a single serialized header. The fallback is
+// only for direct adapter use without a DSH token meter.
+export function hostEstimate(meter, system, messages, tools) {
+  if (typeof meter?.estimateMessage !== 'function') return
+  let total = tools.length ? Math.ceil(JSON.stringify(tools).length / 4) + 4 : 0
+  if (system) total += meter.estimateMessage({ role: 'system', content: [{ type: 'text', text: system }] })
+  for (const msg of messages) total += meter.estimateMessage(msg)
+  return Number.isSafeInteger(total) && total >= 0 ? total : undefined
+}
+
+function estimateItem(item) {
+  if (item.type === 'image' || item.type === 'inputImage' || item.type === 'input_image') return 1536
+  if (item.type === 'function_call') return estimateText(item.name) + estimateText(item.arguments)
+  const parts = item.content ?? item.output
+  if (Array.isArray(parts)) return parts.reduce((sum, part) => sum + 4 + estimateItem(part), 0)
+  return estimateText(item.text ?? parts ?? '')
+}
+
+export function checkBudget(items, budget, used = 0, hostTokens) {
+  const tokens = hostTokens ?? items.reduce((sum, item) => sum + 4 + estimateItem(item), used)
   if (tokens > budget) {
     throw failure('CONTEXT_WINDOW_EXCEEDED',
       '预计输入约 ' + tokens + ' tokens，超过可用预算 ' + budget + '。已停止请求，未截断原文。请在 DSH 中压缩历史或选择更大窗口的模型。')

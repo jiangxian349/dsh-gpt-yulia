@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { failure } from './rpc.js'
 
-
 const hashText = text => createHash('sha256').update(text).digest('hex')
 
 function textOf(message) {
@@ -12,8 +11,11 @@ function textOf(message) {
 /** Join multi-block system messages with paragraph breaks (matching DSH's own serializer). */
 function systemTextOf(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
+  if (blocks.some(b => b?.type !== 'text' || typeof b.text !== 'string')) {
+    throw failure('INVALID_REQUEST', 'DSH 的系统指令只能包含文本。')
+  }
   return blocks
-    .filter((block) => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0)
+    .filter(block => block.text.length > 0)
     .map((block) => block.text)
     .join('\n\n')
     .trim()
@@ -74,111 +76,22 @@ function hasMediaContent(message) {
   return (message?.content ?? []).some((block) => block?.type === 'image' || block?.type === 'file')
 }
 
-/**
- * Identify DSH's superseding context snapshots (blocks whose own contract states
- * that each new copy completely replaces earlier copies of the same category).
- */
-export function classifySnapshotMessage(text) {
-  const trimmed = String(text ?? '').trim()
-  if (!trimmed) return null
-  if (trimmed.startsWith('<system-reminder>')) {
-    if (
-      trimmed.includes('The following information describes your current session.') &&
-      trimmed.includes('It replaces earlier versions of this context')
-    ) {
-      return 'session-context'
-    }
-    if (
-      trimmed.includes('The available skill catalog changed.') &&
-      trimmed.includes('replaces every earlier')
-    ) {
-      return 'skill-catalog'
-    }
-  }
-  if (trimmed.startsWith('Current runtime context.')) {
-    return 'runtime-context'
-  }
-  return null
-}
-
-/**
- * Compact a full conversation transcript before cold replay:
- * - Drops superseded earlier copies of `session-context`, `skill-catalog`, and `runtime-context`
- *   so only the newest copy of each rides along (reclaiming huge replay budget in long chats).
- * - Drops consecutive exact-duplicate injected user messages.
- * Returns both the compacted message list and the latest snapshot digests for seeding the new session.
- */
-export function compactTranscriptMessages(
-  messages,
-  { getText, isInjected, isTimestamp, hasMedia, hashFn },
-) {
-  const list = Array.isArray(messages) ? messages : []
-  const lastCatIdx = new Map()
-  const meta = list.map((msg, idx) => {
-    if (msg?.role !== 'user') return { msg, skip: false, injected: false, category: null, text: '' }
-    if (isTimestamp?.(msg)) return { msg, skip: true, injected: true, category: null, text: '' }
-    const media = Boolean(hasMedia?.(msg))
-    if (media || !isInjected?.(msg)) return { msg, skip: false, injected: false, category: null, text: '' }
-    const text = String(getText(msg) ?? '').trim()
-    const category = classifySnapshotMessage(text)
-    if (category) lastCatIdx.set(category, idx)
-    return { msg, skip: false, injected: true, category, text }
-  })
-
-  const kept = []
-  const latestSnapshots = new Map()
-  let lastInjectedKey = ''
-  let dropped = 0
-
-  for (let i = 0; i < meta.length; i += 1) {
-    const item = meta[i]
-    if (item.skip) {
-      dropped += 1
-      continue
-    }
-    if (!item.injected) {
-      lastInjectedKey = ''
-      kept.push(item.msg)
-      continue
-    }
-    if (item.category) {
-      if (lastCatIdx.get(item.category) !== i) {
-        dropped += 1
-        continue
-      }
-      const digest = hashFn(item.text)
-      latestSnapshots.set(item.category, digest)
-      lastInjectedKey = digest
-      kept.push(item.msg)
-      continue
-    }
-    if (item.text) {
-      const key = hashFn(item.text)
-      if (key === lastInjectedKey) {
-        dropped += 1
-        continue
-      }
-      lastInjectedKey = key
-    }
-    kept.push(item.msg)
-  }
-
-  return { kept, dropped, latestSnapshots }
-}
-
 export function fingerprint(value) {
   return hashText(JSON.stringify(value))
 }
 
+function toolAlias(name, used) {
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(name) && !used.has(name)) return name
+  const cleaned = name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
+  let n = 0
+  while (used.has('dsh_' + n + '_' + cleaned)) n++
+  return 'dsh_' + n + '_' + cleaned
+}
+
 export function toolCatalog(tools) {
   const names = new Map()
-  let serial = 0
   const specs = tools.map(tool => {
-    let name = tool.name
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name) || names.has(name)) {
-      const cleaned = name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)
-      do { name = 'dsh_' + serial++ + '_' + cleaned } while (names.has(name))
-    }
+    const name = toolAlias(tool.name, names)
     names.set(name, tool.name)
     return {
       type: 'function', name,
@@ -221,71 +134,104 @@ async function readImage(block, attachments, signal) {
   return 'data:' + type + ';base64,' + Buffer.from(bytes).toString('base64')
 }
 
-function toolText(text) {
-  return String(text ?? '').replace(/data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]{200,}/gi, '[inline image data omitted]')
+async function visibleContent(message, attachments, signal) {
+  const parts = []
+  for (const block of message.content ?? []) {
+    signal?.throwIfAborted()
+    if (block.type === 'text') {
+      if (block.text) parts.push({ type: 'input_text', text: block.text })
+    } else if (block.type === 'image') {
+      const url = await readImage(block, attachments, signal)
+      parts.push(url ? { type: 'input_image', image_url: url } : { type: 'input_text', text: '[image unavailable]' })
+    } else if (block.type === 'file') {
+      // LlmRuntime normally projects files before adapter dispatch.
+      let path
+      try { path = await attachments?.fileHostPath?.(block.attachment) } catch { /* filename only */ }
+      parts.push({ type: 'input_text', text: '[DSH file] ' + (path || block.attachment?.name || '(unavailable)') })
+    } else {
+      throw failure('INVALID_REQUEST', '无法传递 DSH 消息中的内容类型：' + block.type)
+    }
+  }
+  return parts
 }
 
 export async function toolResult(message, attachments, signal) {
-  const contentItems = []
-  for (const block of message.content ?? []) {
-    if (block.type === 'text') contentItems.push({ type: 'inputText', text: toolText(block.text) })
-    if (block.type === 'image') {
-      const imageUrl = await readImage(block, attachments, signal)
-      contentItems.push(imageUrl ? { type: 'inputImage', imageUrl } : { type: 'inputText', text: '[image unavailable]' })
-    }
-  }
-  if (!contentItems.length) contentItems.push({ type: 'inputText', text: '(empty tool result)' })
+  const parts = await visibleContent(message, attachments, signal)
+  const contentItems = parts.map(part => part.type === 'input_image'
+    ? { type: 'inputImage', imageUrl: part.image_url }
+    : { type: 'inputText', text: part.text })
   return { success: !message.isError, contentItems }
 }
 
-export async function userInput(messages, attachments, signal) {
-  const { kept } = compactTranscriptMessages(messages, {
-    getText: textOf, isInjected: isInjectedUserMessage, hasMedia: hasMediaContent, hashFn: hashText,
-  })
-  const request = kept.findLast(m => m.role === 'user' && !isInjectedUserMessage(m) && !isCompactionCheckpointMessage(m))
-  const lines = []
+// TurnStart accepts user input only. Inject prior messages as typed Responses
+// items, never as labels in a prompt. Do not infer authority from text, tags,
+// attachment names, tool results or the source.kind of a user message.
+export async function turnInput(messages, names, attachments, signal) {
+  const items = []
   const input = []
-  const flush = () => {
-    if (lines.length) input.push({ type: 'text', text: lines.splice(0).join('\n\n'), text_elements: [] })
-  }
-  for (const msg of kept) {
-    let role = msg.role
-    if (msg.role === 'tool') role = 'tool result ' + toolCallIdOf(msg) + (msg.isError ? ' failed' : ' succeeded')
-    if (msg === request) role = 'latest user request'
-    else if (msg.role === 'user' && isInjectedUserMessage(msg)) role = 'context'
-    let label = kept.length === 1 && msg === request ? '' : '[' + role + ']\n'
-    const parts = []
-    const appendText = beforeImage => {
-      if (parts.length || (beforeImage && label)) lines.push(label + parts.splice(0).join('\n'))
-      label = ''
-    }
-    for (const block of msg.content ?? []) {
-      if (block.type === 'text') parts.push(msg.role === 'tool' ? toolText(block.text) : block.text)
-      if (block.type === 'tool-call') {
-        const args = typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {})
-        parts.push('[tool-call ' + block.name + ' ' + block.id + '] ' + args)
+  const aliases = new Map(Array.from(names, ([wire, local]) => [local, wire]))
+  const usedNames = new Set(names.keys())
+  const pending = new Set()
+  const seen = new Set()
+  for (let i = 0; i < messages.length; i++) {
+    signal?.throwIfAborted()
+    const msg = messages[i]
+    if (msg.role === 'system' || msg.role === 'developer') {
+      const text = systemTextOf(msg)
+      if (text) items.push({ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] })
+    } else if (msg.role === 'assistant') {
+      let content = []
+      const flush = () => {
+        if (content.length) items.push({ type: 'message', role: 'assistant', content })
+        content = []
       }
-      if (block.type === 'image') {
-        // Keep interleaved text and pictures in the order DSH supplied them.
-        // Label historical image-only messages, but never add a fake user turn.
-        appendText(true)
+      for (const block of msg.content) {
+        if (block.type === 'reasoning') continue
+        if (block.type === 'text') {
+          if (block.text) content.push({ type: 'output_text', text: block.text })
+          continue
+        }
+        if (block.type !== 'tool-call') throw failure('INVALID_REQUEST', '不支持的 DSH 助手消息内容：' + block.type)
         flush()
-        const url = await readImage(block, attachments, signal)
-        input.push(url ? { type: 'image', url } : { type: 'text', text: '[image unavailable]', text_elements: [] })
+        if (!block.id || !block.name || seen.has(block.id)) {
+          throw failure('INVALID_REQUEST', '历史工具调用缺少名称或 ID，或 ID 重复。')
+        }
+        seen.add(block.id)
+        pending.add(block.id)
+        // A removed plugin may still have results in the DSH transcript.
+        // Retain the name without adding a callable tool to the active list.
+        if (!aliases.has(block.name)) {
+          const name = toolAlias(block.name, usedNames)
+          aliases.set(block.name, name)
+          usedNames.add(name)
+        }
+        items.push({ type: 'function_call', call_id: block.id, name: aliases.get(block.name),
+          arguments: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}) })
       }
-      if (block.type === 'file') {
-        let path
-        try { path = await attachments?.fileHostPath?.(block.attachment) } catch { /* filename only */ }
-        parts.push('[DSH file] ' + (path || block.attachment?.name || '(unavailable)'))
+      flush()
+    } else if (msg.role === 'tool') {
+      const id = toolCallIdOf(msg)
+      if (!pending.delete(id)) throw failure('INVALID_REQUEST', 'DSH 历史包含重复或无法匹配的工具结果。')
+      const parts = await visibleContent(msg, attachments, signal)
+      // Historical function outputs have no separate success flag.
+      if (msg.isError) parts.unshift({ type: 'input_text', text: '[DSH tool error]' })
+      items.push({ type: 'function_call_output', call_id: id, output: parts.length ? parts : '' })
+    } else if (msg.role === 'user') {
+      const content = await visibleContent(msg, attachments, signal)
+      if (i === messages.length - 1) {
+        for (const part of content) input.push(part.type === 'input_image'
+          ? { type: 'image', url: part.image_url }
+          : { type: 'text', text: part.text, text_elements: [] })
+      } else if (content.length) {
+        items.push({ type: 'message', role: 'user', content })
       }
+    } else {
+      throw failure('INVALID_REQUEST', '无法传递 DSH 消息角色：' + msg.role)
     }
-    if (msg.role === 'tool' && label && !parts.length) parts.push('(no text)')
-    appendText(false)
   }
-  if (trailingBatch(kept).results.length) lines.push('Continue from the recorded tool results. Do not repeat completed actions.')
-  flush()
-  if (!input.length) throw new Error('没有可发送的消息或图片。')
-  return input
+  if (pending.size) throw failure('INVALID_REQUEST', '历史工具调用缺少结果，已停止重放。')
+  if (!input.length && !items.length) throw failure('INVALID_REQUEST', '没有可发送的消息或图片。')
+  return { items, input }
 }
 
 // Last tool batch only. A later real user request starts a fresh operation.
@@ -313,7 +259,7 @@ export function completedOperations(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg.role === 'user' && !isInjectedUserMessage(msg)) break
-    if (msg.role === 'tool') results.add(toolCallIdOf(msg))
+    if (msg.role === 'tool' && !msg.isError) results.add(toolCallIdOf(msg))
     if (msg.role === 'assistant') {
       for (const block of msg.content) {
         if (block.type === 'tool-call' && block.id && results.delete(block.id)) {

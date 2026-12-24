@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { fingerprint, isCompactionCheckpointMessage, operationKey, toolCallIdOf, toolResult, userInput } from './history.js'
+import { fingerprint, isCompactionCheckpointMessage, operationKey, toolCallIdOf, toolResult, turnInput } from './history.js'
 import { cancellable, failure, turnFailure } from './rpc.js'
-import { summarySchema, validatedSummary } from './summary.js'
+import { validatedSummary } from './summary.js'
 import { checkBudget } from './context.js'
 
 export function usageOf(last) {
@@ -42,7 +42,8 @@ export class Conversation {
     if (this.calls.size) {
       if (rest.length !== this.calls.size || rest.some(m => m.role !== 'tool' || !this.calls.has(toolCallIdOf(m)))) return
       if (new Set(rest.map(toolCallIdOf)).size === this.calls.size) return rest
-    } else if (assistant && rest.length && rest.every(m => m.role === 'user')) {
+    } else if (assistant && rest.length && rest.every(m => ['user', 'system', 'developer'].includes(m.role))) {
+      if (assistant.content.some(b => b.type !== 'text' && b.type !== 'reasoning')) return
       const text = assistant.content.filter(b => b.type === 'text').map(b => b.text).join('')
       if (fingerprint(text) === this.answer) return rest
     }
@@ -51,12 +52,24 @@ export class Conversation {
   receive(event) {
     if (this.closed) return false
     const { id, method, params } = event
-    if (method === 'thread/compacted' || (method === 'item/completed' && params.item?.type === 'contextCompaction')) {
+    if (this.turnId && params.turnId && this.turnId !== params.turnId) return false
+    if (method === 'thread/compacted' ||
+        ((method === 'item/started' || method === 'item/completed') && params.item?.type === 'contextCompaction')) {
       this.compacted = true
+      // DSH must decide what to compact. Do not publish a response (or
+      // dispatch a tool) against a silently substituted transcript.
+      if (this.active) this.close(failure('CONTEXT_WINDOW_EXCEEDED', 'Codex 发生内部压缩，已停止本轮，交由 DSH 处理原始上下文。'))
       return true
     }
     if (id != null && method !== 'item/tool/call') return false
-    if (!this.active || (this.turnId && params.turnId && this.turnId !== params.turnId)) return false
+    if (!this.active) return false
+    if (method === 'item/tool/call' && this.compacting) {
+      // Keep the host's definitions for prefix reuse, never dispatch a tool
+      // during DSH summarization, even if a model ignores the directive.
+      this.rpc.send({ id, result: { success: false, contentItems: [] } })
+      this.close(failure('INVALID_RESPONSE', '摘要期间收到工具调用，已停止压缩，未执行工具。'))
+      return true
+    }
     if (method === 'item/tool/call' && (!this.names.has(params.tool) || params.namespace)) {
       this.rpc.send({ id, result: { success: false, contentItems: [{ type: 'inputText', text: 'Unknown DSH tool' }] } })
       return true
@@ -115,8 +128,9 @@ export class Conversation {
     this.queue.length = 0
   }
 
-  async *step(messages, delta, attachments, effort, signal, { purpose, budget, firstTimeout, replayed, onUsage, onOutput } = {}) {
+  async *step(messages, delta, attachments, effort, signal, { purpose, budget, firstTimeout, replayed, onUsage, onOutput, hostTokens } = {}) {
     const compact = purpose === 'compaction'
+    this.compacting = compact
     let finalItem
     this.prefix = fingerprint(messages)
     this.length = messages.length
@@ -128,25 +142,37 @@ export class Conversation {
         if (this.closed) throw this.closed
         replies.push({ key, result })
       }
-      this.occupied = checkBudget(replies.flatMap(r => r.result.contentItems), budget, this.occupied)
+      this.occupied = checkBudget(replies.flatMap(r => r.result.contentItems), budget, this.occupied, hostTokens)
       for (const { key, result } of replies) {
         const op = this.calls.get(key)
         op.result = result
-        this.replayed?.add(op.signature)
+        if (result.success) this.replayed?.add(op.signature)
         for (const id of op.ids) this.rpc.send({ id, result })
         this.calls.delete(key)
       }
     } else {
-      const input = await cancellable(userInput(delta, attachments, signal), signal)
+      const { items, input } = await cancellable(turnInput(delta, this.names, attachments, signal), signal)
       if (this.closed) throw this.closed
       signal?.throwIfAborted()
       // Keep the recovery guard across tool handoffs within this Codex turn.
       this.replayed = replayed
-      this.occupied = checkBudget(input, budget, this.occupied)
+      this.occupied = checkBudget([...items, ...input], budget, this.occupied, hostTokens)
+      if (items.length) {
+        try {
+          await cancellable(this.rpc.request('thread/inject_items', { threadId: this.threadId, items }), signal)
+        } catch (error) {
+          if (error.code === 'METHOD_NOT_FOUND' || /method not found|unknown method|unsupported method|-32601/i.test(error.message)) {
+            throw failure('INVALID_REQUEST', '当前 Codex 不支持按角色恢复 DSH 历史，请更新 Codex。')
+          }
+          throw error
+        }
+        if (this.closed) throw this.closed
+        signal?.throwIfAborted()
+      }
       this.turnTokens = 0
       this.active = true
       const start = this.rpc.request('turn/start', {
-        threadId: this.threadId, input, effort, ...(compact ? { outputSchema: summarySchema } : {}),
+        threadId: this.threadId, input, effort,
       })
       const { turn } = await cancellable(start, signal).catch(error => {
         if (signal?.aborted) {
@@ -199,8 +225,18 @@ export class Conversation {
         deadline = Date.now() + this.timeout
       }
       if (compact && method.startsWith('item/')) {
-        if (method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.phase !== 'commentary') {
-          finalItem = p.item
+        if (method === 'item/agentMessage/delta' && p.delta && !completed.has(p.itemId)) {
+          streamed.set(p.itemId, (streamed.get(p.itemId) || '') + p.delta)
+        }
+        if (method === 'item/completed' && p.item?.type === 'agentMessage') {
+          const item = p.item
+          if (completed.has(item.id)) continue
+          if (!String(item.text ?? '').startsWith(streamed.get(item.id) ?? '')) {
+            throw failure('INVALID_RESPONSE', '压缩流与最终摘要不一致，已保留原历史。')
+          }
+          streamed.delete(item.id)
+          completed.add(item.id)
+          if (item.phase !== 'commentary') finalItem = item
         }
         continue
       }
@@ -265,7 +301,7 @@ export class Conversation {
         if (p.turn.status === 'interrupted') throw failure('ABORTED', '请求已取消')
         if (p.turn.status !== 'completed') throw turnFailure(p.turn.error)
         if (compact) {
-          if (this.compacted) throw failure('CONTEXT_WINDOW_EXCEEDED', 'Codex 已在摘要过程中压缩输入，DSH 保留原上下文。')
+          if (streamed.size) throw failure('INVALID_RESPONSE', '摘要流未完整结束，已保留原历史。')
           yield* append('text', finalItem?.id, validatedSummary(finalItem))
           yield* endBlock()
         }

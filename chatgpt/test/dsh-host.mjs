@@ -25,6 +25,7 @@ if (offline) {
 const libraries = await hostLibraries()
 const { load, close } = libraries
 const { Context } = await load('cordis')
+const { TokenMeter } = await load('dsh-token-meter')
 const { BasicCompactionEngine } = await load('dsh-compaction-basic')
 const { LlmRuntime, BlockAssembler, createAssistantMessage, createToolResultMessage } = await load('dsh-llm')
 const ctx = new Context()
@@ -36,11 +37,14 @@ ctx.provide('connection', { fetch: { register(r) {
 } } })
 // Only the DSH services and the summarizer run here. Supply a synthetic
 // session and never open the user's actual history or register a live route.
-ctx.provide('tokenMeter', {})
+ctx.provide('tokenMeter', {
+  estimateMessage: TokenMeter.prototype.estimateMessage,
+  measure: () => ({ totalTokens: 1000 }),
+})
 ctx.provide('sessions', {})
 ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
 const host = await ctx.plugin(LlmRuntime)
-const compaction = await ctx.plugin(BasicCompactionEngine, { auto: false })
+const compaction = await ctx.plugin(BasicCompactionEngine, { auto: offline })
 const provider = plugin.PROVIDER
 const llm = ctx.get('llm')
 if (offline) copyFileSync(new URL('../../dsh-gpt-yulia.local.example.json', import.meta.url), settingsFile, constants.COPYFILE_EXCL)
@@ -60,18 +64,29 @@ try {
       assert.equal((await response.json()).ok, true)
       assert.equal(selected.config.model, model)
       if (offline) {
-        assert.equal(selected.context.contextWindow, i === 0 ? 115200 : 512000)
+        assert.equal(selected.context.contextWindow, i === 0 ? 128000 : 512000)
+        assert.equal(selected.systemPromptUpdate, 'in-history')
+        assert.ok(selected.retryPolicy.maxRetries > 0)
+        const engine = ctx.get('compaction')
+        const pressure = () => engine.compactPressure({ session: { seq: 0 } }, { config: { provider, model } },
+          AbortSignal.timeout(3000), false)
+        assert.equal(await pressure(), null)
+        assert.equal(offlineRuntime.contextSettings().compaction.headroom, engine.config.headroomTokens)
         const post = (route, body) => route.fetch(new Request('http://localhost' + route.path, {
           method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
         }))
         if (i === 1) {
           const small = await post(network, { action: 'context', contextWindow: 64000 })
-          assert.equal((await small.json()).contextSettings.advertised, 64000)
+          const smallWindow = (await small.json()).contextSettings
+          assert.equal(smallWindow.advertised, 64000)
+          assert.ok(smallWindow.compaction.headroom > 64000)
+          await assert.rejects(pressure(), /pressure budget/)
+          console.log('PASS real DSH pressure policy detected for custom 64K, default and 512K accepted')
           const send = async handle => {
             const assembler = new BlockAssembler()
             for await (const chunk of handle.stream({
               ...handle.config, sessionId: 'window-change', signal: AbortSignal.timeout(6000),
-              messages: [{ role: 'user', content: [{ type: 'text', text: 'A'.repeat(235000) }] }], tools: [],
+              messages: [{ role: 'user', content: [{ type: 'text', text: 'A'.repeat(270000) }] }], tools: [],
             })) assembler.push(chunk)
             return assembler.finish
           }
@@ -84,7 +99,7 @@ try {
         }
         const contextWindow = i === 0 ? 512000 : null
         const changed = await post(network, { action: 'context', contextWindow })
-        const expected = contextWindow ?? 115200
+        const expected = contextWindow ?? 128000
         assert.equal((await changed.json()).contextSettings.advertised, expected)
         assert.equal((await llm.prepareCall({ provider, model })).context.contextWindow, expected)
         console.log('PASS DSH model context', selected.context.contextWindow, '->', expected)
@@ -122,6 +137,27 @@ try {
         })) assembler.push(chunk)
         assert.ok(!assembler.finish.failure, JSON.stringify(assembler.finish.failure))
         return assembler
+      }
+      if (offline) {
+        const { SystemPrompt } = await load('dsh-system-prompt')
+        const section = text => ({ kind: 'active', name: 'plugin-test', order: 1, text })
+        const update = (old, text) => {
+          const state = { sections: old ? [section(old)] : [], complete: false, needsRebuild: false }
+          return SystemPrompt.prototype.systemUpdates.call({ admission: { stateOf: () => state } },
+            { surface: { nodes: old ? [0, 1] : [] } }, [section(text)], false)[0].message
+        }
+        const request = [update(null, 'original'), { role: 'user', content: [{ type: 'text', text: 'q1' }] }]
+        const a = await turn(request, tools, 'updated-system')
+        const decoded = part => JSON.parse(part.blocks().find(b => b.type === 'text').text)
+        request.push(createAssistantMessage({ source: { provider, model }, content: a.blocks() }),
+          update('original', 'replacement'), { role: 'user', content: [{ type: 'text', text: 'q2' }] })
+        const b = decoded(await turn(request, tools, 'updated-system'))
+        assert.equal(b.threadId, decoded(a).threadId)
+        assert.equal(b.instructions, 'original')
+        assert.deepEqual(b.history.map(i => i.role), ['developer'])
+        assert.match(b.history[0].content[0].text, /replacement/)
+        assert.equal(b.input[0].text, 'q2')
+        console.log('PASS DSH SystemPrompt replacement stays a separate developer instruction on the same thread')
       }
       const first = await turn()
       assert.equal(first.finish.kind, 'tool-calls')
@@ -167,7 +203,11 @@ try {
           tools, 'reload-pending')
         assert.equal(resumed.finish.kind, 'stop')
         const replay = JSON.parse(resumed.blocks().find(b => b.type === 'text').text)
-        assert.equal(replay.input[0].text.split('AFTER_RELOAD_73').length, 2)
+        assert.deepEqual(replay.input, [])
+        assert.deepEqual(replay.history.map(x => x.role || x.type), ['user', 'function_call', 'function_call_output'])
+        assert.equal(replay.history[1].call_id, id)
+        assert.equal(replay.history[2].call_id, id)
+        assert.equal(replay.history[2].output[0].text, 'AFTER_RELOAD_73')
         console.log('PASS DSH unload while waiting for a tool and cold replay of its result')
       }
     } finally {

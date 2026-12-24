@@ -750,7 +750,7 @@ window.__ModuleLoader__.load({
             h('div', { style: { minWidth: 0 } },
               h('div', { style: { fontWeight: 500 } }, '消息无响应或报错时自动诊断修复'),
               h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '连接失败时，若尚未输出内容或交付工具调用，尝试自动恢复并重试一次。')),
+                '尚未输出或交付工具时尝试恢复连接。消息重试由 DSH 决定。')),
             h('input', {
               type: 'checkbox',
               checked: doc.doctorEnabled,
@@ -1039,14 +1039,25 @@ window.__ModuleLoader__.load({
       const selected = selectedModel && byModel
         ? (Object.hasOwn(byModel, selectedModel) ? byModel[selectedModel] : { model: selectedModel })
         : saved
-      const { model, advertised, maximum, measured, source } = selected || {}
+      const { model, advertised, maximum, measured, source, compaction } = selected || {}
+      // These checks only advise on the active DSH policy. No synthetic
+      // capacity or automatic changes to a user's manual setting.
+      const fits = n => {
+        if (!compaction) return true
+        const threshold = Math.floor(Math.min(n * compaction.ratio, n - compaction.headroom))
+        return threshold > (compaction.retain ?? Math.floor(n * compaction.fraction))
+      }
       const limit = catalogMaximum ?? 10_000_000
-      const presets = [64000, 128000, 200000, 256000, 272000, 400000, 500000, 512000, 800000].filter(n => n <= limit)
-      if (catalogMaximum && !presets.includes(catalogMaximum)) presets.push(catalogMaximum)
-      const choice = draft?.choice ?? (mode === 'manual'
+      const presets = [64000, 128000, 200000, 256000, 272000, 400000, 500000, 512000, 800000]
+        .filter(n => n <= limit && fits(n))
+      if (catalogMaximum && fits(catalogMaximum) && !presets.includes(catalogMaximum)) presets.push(catalogMaximum)
+      // A model switch can remove a preset while it is being edited.
+      // Keep the numeric draft visible instead of showing the first option.
+      const lostPreset = draft && /^\d+$/.test(draft.choice) && !presets.includes(Number(draft.choice))
+      const choice = lostPreset ? 'custom' : draft?.choice ?? (mode === 'manual'
         ? presets.includes(contextWindow) ? String(contextWindow) : 'custom'
         : mode || 'auto')
-      const text = draft?.text ?? String(contextWindow ?? '')
+      const text = lostPreset ? draft.choice : draft?.text ?? String(contextWindow ?? '')
       const value = choice === 'auto' ? null : choice === 'custom' ? parseWindow(text) : Number(choice)
       const invalid = choice !== 'ceiling' && value !== null &&
         (!Number.isSafeInteger(value) || value < 1 || value > limit)
@@ -1063,6 +1074,9 @@ window.__ModuleLoader__.load({
         : label + ' · ' + (source === 'estimate' ? '预估 ' : '') + formatTokens(advertised)
       let tip = ''
       if (invalid) tip = '请输入 1 至 ' + limit.toLocaleString('en-US') + ' 之间的整数，可使用 K 或 M。'
+      else if ((value || advertised) && !fits(Math.min(value ?? advertised, maximum ?? limit))) {
+        tip = '当前窗口不足以满足 DSH 自动压缩策略（预留 ' + formatTokens(compaction.headroom) + '）。请增大窗口或调整 DSH 压缩设置。'
+      }
       else if (choice === 'ceiling') tip = '旧配置只限制 DSH 上限。选择预设或自定义并保存后，Codex 会同步调整。'
       else if (value && maximum && value > maximum) tip = model + ' 最多可用 ' + formatTokens(maximum) + '，将按模型上限生效。'
       else if (value && value < 32000) tip = '窗口较小，系统提示词和工具定义可能占满上下文。'
@@ -1107,7 +1121,7 @@ window.__ModuleLoader__.load({
               model && h('div', null, model, maximum ? ' · 可用上限 ' + formatTokens(maximum) : '',
                 measured ? ' · Codex 回报 ' + formatTokens(measured) : ''),
               h('div', null, '应用于本插件的所有模型，下次发送消息时更新对话中的上下文条。'),
-              choice === 'auto' && h('div', null, '自动模式按模型可用窗口预留 10% 给压缩。'),
+              choice === 'auto' && h('div', null, '自动模式使用模型可用窗口，压缩时机和保留内容由 DSH 决定。'),
               !advertised && h('div', null, '当前模型尚未出现在列表中，请刷新模型。'),
               source === 'estimate' && h('div', null, '尚未读取模型窗口，收到 Codex 回报后会校准。'),
               choice === 'custom' && !invalid && h('div', null, '目标窗口 ' + formatTokens(value))),
@@ -1522,7 +1536,9 @@ window.__ModuleLoader__.load({
           },
             h('div', null,
               h(Line, { label: '通路' }, '本机 Codex app-server · ' + (runtime?.connected ? '已连接' : '未连接')),
-              h(Line, { label: '工具' }, '由 DSH 执行并回传结果'),
+              h(Line, { label: '指令' }, '使用 DSH 系统指令，隔离 Codex 个人指令和内置工具'),
+              h(Line, { label: '工具' }, '由 DSH 审批、执行并回传结果'),
+              h(Line, { label: '上下文' }, '由 DSH 管理历史和压缩。输出上限用于预算估算，Codex 接口不支持强制指定输出上限或温度。'),
               h(Line, { label: '代理' }, ps.effective.label),
               plan && h(Line, { label: '订阅' }, 'ChatGPT ' + plan + ' · Codex 套餐标识 ' + data.planType),
               route.warning && h(NoticeBox, { notice: { kind: 'warn', text: route.warning } }),
@@ -1538,7 +1554,7 @@ window.__ModuleLoader__.load({
                 h('div', { title: '剩余输入预算 ' + percent(1 - context.occupied / context.budget) },
                   h(Meter, { fraction: 1 - context.occupied / context.budget }))),
               stats && h(Line, { label: '本次运行' }, '完成 ' + stats.completed + ' · 工具步骤 ' + stats.toolSteps +
-                ' · 取消 ' + stats.cancelled + ' · 失败 ' + stats.failed + ' · 重试 ' + stats.recoveries + ' · ' + stats.tokens + ' token'),
+                ' · 取消 ' + stats.cancelled + ' · 失败 ' + stats.failed + ' · 恢复尝试 ' + stats.recoveries + ' · ' + stats.tokens + ' token'),
               gateway?.listening && h(Line, { label: '本机网关' }, '活动隧道 ' + gateway.active + ' · 请求 ' + gateway.total + ' · 失败 ' + gateway.failed),
               lastFailure && h(Line, { label: '最近失败' }, shortTime(lastFailure.at) + ' · ' + lastFailure.code),
               lastRecovery && h(Line, { label: '最近恢复' }, shortTime(lastRecovery.at) + ' · ' + lastRecovery.code + ' · ' + lastRecovery.action),
