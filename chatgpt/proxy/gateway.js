@@ -9,10 +9,13 @@
  *   github.com/yuaotian/antigravity-proxy (BSD-2-Clause).
  */
 import { randomBytes } from 'node:crypto'
-import http from 'node:http'
-import https from 'node:https'
+import { createRequire } from 'node:module'
 import net from 'node:net'
-import tls from 'node:tls'
+
+// The inherit and direct paths never start a gateway. Resolve these built-ins
+// only on first use, without yielding between a route check and socket setup.
+const builtin = createRequire(import.meta.url)
+const httpTransport = secure => builtin(secure ? 'node:https' : 'node:http')
 
 const DEFAULT_HALF_CLOSED_TIMEOUT_MS = 60_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
@@ -257,7 +260,7 @@ function rawTcpProbe(host, port, payload, timeoutMs, secure = false) {
     let done = false
     let received = Buffer.alloc(0)
     const socket = secure
-      ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host })
+      ? builtin('node:tls').connect({ host, port, servername: net.isIP(host) ? undefined : host })
       : net.connect({ host, port })
     const finish = (res) => {
       if (done) return
@@ -457,7 +460,7 @@ export class LocalProxyGateway {
         maskedUrl: this.getMaskedUrl(),
       }
     }
-    const server = http.createServer((req, res) => {
+    const server = httpTransport(false).createServer((req, res) => {
       void this.#handleHttpRequest(req, res).catch(() => res.destroy())
     })
     // CONNECT leaves Node's HTTP pool before the upstream has accepted the
@@ -643,7 +646,7 @@ export class LocalProxyGateway {
       if (hasAuth) {
         headers['Proxy-Authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
       }
-      const transport = route.mode === 'https' ? https : http
+      const transport = httpTransport(route.mode === 'https')
       const upReq = transport.request({ host, port, method: 'CONNECT', path: authority, headers, signal })
       upReq.setTimeout(this.connectTimeoutMs, () => {
         upReq.destroy(new Error(`上游代理 ${host}:${port} 建连超时`))
@@ -762,7 +765,7 @@ export class LocalProxyGateway {
       const headers = { ...req.headers, host: targetUrl.host }
       delete headers['proxy-authorization']
       delete headers['proxy-connection']
-      let transport = secure ? https : http
+      let transport = httpTransport(secure)
       const options = {
         host: targetHost, port: targetPort, method: req.method, signal, headers,
         path: targetUrl.pathname + targetUrl.search,
@@ -774,14 +777,14 @@ export class LocalProxyGateway {
         if (signal.aborted || res.destroyed) return socket.destroy()
         if (head?.length) socket.unshift(head)
         options.createConnection = () => secure
-          ? tls.connect({ socket, host: targetHost, servername: net.isIP(targetHost) ? undefined : targetHost })
+          ? builtin('node:tls').connect({ socket, host: targetHost, servername: net.isIP(targetHost) ? undefined : targetHost })
           : socket
       } else if (route.mode === 'http' || route.mode === 'https') {
         const { host, port, username, password, hasAuth } = route.upstream
         if (hasAuth) {
           headers['proxy-authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
         }
-        transport = route.mode === 'https' ? https : http
+        transport = httpTransport(route.mode === 'https')
         Object.assign(options, { host, port, path: targetUrl.toString() })
       }
 

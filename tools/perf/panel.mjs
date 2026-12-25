@@ -1,0 +1,141 @@
+import { createRequire } from 'node:module'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { cpus, release } from 'node:os'
+import assert from 'node:assert/strict'
+import { fixture, shell } from './panel-fixture.mjs'
+import { verifyPanels } from './panel-checks.mjs'
+
+const [source,dest,action='all',samples='9'] = process.argv.slice(2)
+if (!source || !dest) throw Error('node tools/perf/panel.mjs <source> <output> [screens|bench|all] [trials]')
+const dir = resolve(dest)
+mkdirSync(dir,{recursive:true})
+const require = createRequire(resolve(process.env.PERF_DEPS || 'dist/perf-20261225/deps','package.json'))
+const {chromium} = require('playwright-core')
+const executablePath = [process.env.CHROME_PATH,'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  '/usr/bin/chromium','/usr/bin/google-chrome','/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(f=>f&&existsSync(f))
+if(!executablePath) throw Error('Set CHROME_PATH to a local Chromium binary')
+const client = readFileSync(resolve(source,'chatgpt/client.js'),'utf8')
+const files = {
+  react:'react/cjs/react.production.js',scheduler:'scheduler/cjs/scheduler.production.js',
+  'react-dom':'react-dom/cjs/react-dom.production.js','react-dom/client':'react-dom/cjs/react-dom-client.production.js',
+}
+const libs = 'window.lib={};' + Object.entries(files).map(([name,path])=>{
+  const src=readFileSync(resolve(require.resolve(path.split('/')[0]+'/package.json'),'..',path.slice(path.indexOf('/')+1)),'utf8')
+  return '(function(){const module={exports:{}};(function(module,exports,require){\n'+src+
+    '\n})(module,module.exports,id=>window.lib[id]);window.lib["'+name+'"]=module.exports})();'
+}).join('\n')
+const browser = await chromium.launch({headless:true,executablePath,
+  args:['--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--disable-default-apps',
+    '--disable-features=MediaRouter,OptimizationHints','--disable-extensions','--disable-gpu','--no-default-browser-check']})
+const raw={source:resolve(source),node:process.version,os:release(),cpu:cpus()[0].model,
+  chromium:browser.version(),react:require('react/package.json').version,bytes:Buffer.byteLength(client),date:new Date(),
+  normal:[],large:[],screens:[]}
+const save=()=>writeFileSync(join(dir,action==='screens'?'screens.json':'panel.json'),JSON.stringify(raw,null,2))
+const median=a=>{const b=[...a].sort((x,y)=>x-y);return (b[Math.floor((b.length-1)/2)]+b[Math.floor(b.length/2)])/2}
+async function withPanel(count,scene,width,measure,run) {
+  const context=await browser.newContext({viewport:{width,height:810},deviceScaleFactor:1,locale:'zh-CN',
+    timezoneId:'Asia/Shanghai',colorScheme:scene==='light'?'light':'dark',reducedMotion:'reduce',offline:true})
+  const errors=[]
+  await context.route('**/*',route=>{errors.push(route.request().url().split('?')[0]);return route.abort()})
+  const page=await context.newPage()
+  page.on('pageerror',error=>errors.push(error.stack))
+  page.on('console',m=>{ if(m.type()==='error')errors.push(m.text()) })
+  try {
+    await page.setContent(shell)
+    await page.addScriptTag({content:libs})
+    await page.evaluate(fixture,{count,scene,fixed:!measure})
+    const channel=await context.newCDPSession(page)
+    const memory=async()=>{
+      await channel.send('HeapProfiler.collectGarbage')
+      const heap=await channel.send('Runtime.getHeapUsage')
+      return heap.usedSize
+    }
+    const base=measure?await memory():0
+    const start=await page.evaluate(async code=>{
+      const t0=performance.now()
+      const init=new Function('window','fetch',code)
+      init(window,window.fetch)
+      const t1=performance.now()
+      const initial=await window.bench.mount()
+      return {compileMs:t1-t0,initialMs:initial,readyMs:performance.now()-t0}
+    },client)
+    await page.evaluate(()=>document.fonts.ready)
+    const result = await run(page,memory,base,start)
+    await page.evaluate(()=>window.bench.unmount())
+    assert.deepEqual(errors,[])
+    return result
+  } catch(error){
+    if(errors.length) console.error(errors.slice(0,2))
+    throw error
+  } finally {await context.close()}
+}
+async function screenshots(){
+  for(const scene of ['overview','context','nodes','failure','models','light','narrow','quota']){
+    const width=scene==='narrow'?380:650
+    const info=await withPanel(12,scene,width,false,async page=>{
+      await page.evaluate(async scene=>{
+        const b=window.bench
+        if(scene==='context'||scene==='narrow')await b.expand('context')
+        if(scene==='models')await b.expand('models')
+        if(scene==='nodes')await b.expand('clash')
+        if(scene==='context'){
+          b.button('立即诊断').click()
+          await b.waitFor(()=>document.querySelector('[data-panel=diagnosis-details]'))
+        }
+        if(scene==='failure'){
+          b.button('切换到 香港 · 02').click()
+          await b.waitFor(()=>b.log.includes('select') && b.log.filter(a=>a==='read').length>1 && !b.button('刷新').disabled)
+        }
+        await document.fonts.ready
+        await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+      },scene)
+      const path=join(dir,scene+'.png')
+      await page.screenshot({path,fullPage:true,animations:'disabled'})
+      return page.evaluate(()=>{
+        const el=document.querySelector('main')
+        return {width:innerWidth,height:Math.max(innerHeight,document.documentElement.scrollHeight),
+          overflow:document.documentElement.scrollWidth-innerWidth,elementOverflow:el.scrollWidth-el.clientWidth,
+          dom:el.querySelectorAll('*').length}
+      })
+    })
+    raw.screens.push({scene,...info});save()
+    console.log(scene,info.width+'x'+info.height,'overflow',info.overflow,info.elementOverflow)
+  }
+}
+async function bench(count){
+  return withPanel(count,'speed',650,true,async(page,memory,base,start)=>{
+    const idle=await memory()
+    const openMs=await page.evaluate(()=>window.bench.expand('clash'))
+    const mounted=await memory()
+    const stats=await page.evaluate(async()=>{
+      const all=document.querySelectorAll('main *').length
+      const rows=document.querySelectorAll('.dsh-gpt-node-row').length
+      if(!rows) throw Error('no rows')
+      const {searchMs,modelMs}=await window.bench.exercise()
+      return {all,rows,searchMs,modelMs}
+    })
+    const after=await memory()
+    return {...start,openMs,idleHeap:idle-base,openHeap:mounted-base,updateHeap:after-base,baseHeap:base,
+      dom:stats.all,rows:stats.rows,searchMs:median(stats.searchMs),modelMs:median(stats.modelMs),
+      searchSamples:stats.searchMs,modelSamples:stats.modelMs}
+  })
+}
+try{
+  if(action==='verify') await verifyPanels(withPanel)
+  if(action==='all'||action==='screens') await screenshots()
+  if(action==='all'||action==='bench'){
+    for(let i=0;i<Number(samples);i++){
+      for(const n of [12,600]){
+        const field=n===12?'normal':'large'
+        raw[field].push(await bench(n))
+        save()
+      }
+    }
+    for(const field of ['normal','large']){
+      const arr=raw[field]
+      console.log(field,arr.length,Object.fromEntries(Object.keys(arr[0]).filter(k=>typeof arr[0][k]==='number')
+        .map(k=>[k,Number(median(arr.map(s=>s[k])).toFixed(3))])))
+    }
+  }
+} finally{await browser.close()}

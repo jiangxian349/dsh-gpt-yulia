@@ -442,14 +442,9 @@ window.__ModuleLoader__.load({
         action ?? null)
     }
 
-    function CollapsibleSection({ id, title, summary, summaryColor, action, defaultOpen = false, controlledOpen, onToggle, children }) {
-      const [localOpen, setLocalOpen] = React.useState(defaultOpen)
-      const open = typeof controlledOpen === 'boolean' ? controlledOpen : localOpen
-      const toggle = () => {
-        if (typeof onToggle === 'function') onToggle(!open)
-        else setLocalOpen((prev) => !prev)
-      }
-
+    function CollapsibleSection({ id, title, summary, summaryColor, action, children }) {
+      const [open, setOpen] = React.useState(false)
+      const toggle = () => setOpen(prev => !prev)
       return h('div', {
         'data-collapsible': id,
         'data-open': open ? 'true' : 'false',
@@ -499,7 +494,7 @@ window.__ModuleLoader__.load({
             borderTop: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.14))',
             padding: '12px 14px',
           },
-        }, children))
+        }, typeof children === 'function' ? children() : children))
     }
 
     function TopDiagnosisSection({ doc, doctorLoadError, onReloadDoctor }) {
@@ -607,6 +602,188 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------- Collapsible Clash & policy details ---------------- */
+    // Build the index once per server snapshot or explicit order preview.
+    function nodeIndex(info, preview) {
+      const nodes = info?.nodes ?? []
+      const nodeOrder = mergeOrderedNodes(nodes, info?.nodePriority)
+      const disabledSet = new Set()
+      const byName = new Map()
+      for (const node of nodes) {
+        byName.set(node.name, node)
+        if (node.disabled) disabledSet.add(node.name)
+      }
+      const latency = name => {
+        const n = byName.get(name)
+        return n.disabled || n.failed || !n.delay ? Infinity : n.delay
+      }
+      // Changing how the list is displayed must never change the live route.
+      const viewOrder = preview === 'delay' ? [...nodeOrder].sort((a, b) => latency(a) - latency(b))
+        : preview === 'default' ? nodes.map(n => n.name) : nodeOrder
+      return { nodes, nodeOrder, disabledSet, viewOrder, byName }
+    }
+
+    // Only build the rows in or near the viewport. The scroll area still
+    // represents every result, and ranks always refer to the unfiltered list.
+    function NodeTable({ doc, visibleNodes, searchQuery, showSearch }) {
+      const viewport = React.useRef(null)
+      const [first, setFirst] = React.useState(0)
+      const [compact, setCompact] = React.useState(false)
+      const count = visibleNodes.length
+      const windowed = count > 48
+      const stride = compact ? 76 : 46
+      const start = windowed ? Math.max(0, Math.min(first - 5, count - 20)) : 0
+      const end = windowed ? Math.min(start + 20, count) : count
+      React.useLayoutEffect(() => {
+        const list = viewport.current
+        if (!list || !window.ResizeObserver) return
+        const measure = () => setCompact(list.clientWidth < 436)
+        measure()
+        const observer = new window.ResizeObserver(measure)
+        observer.observe(list)
+        return () => observer.disconnect()
+      }, [])
+      // A narrow panel puts actions on a second line. Keep the same node
+      // anchored when row height changes, not the old pixel offset.
+      React.useLayoutEffect(() => {
+        if (viewport.current && windowed) viewport.current.scrollTop = first * stride
+      }, [stride, windowed])
+      const rows = visibleNodes.slice(start, end).map((row, i) => h(NodeRow, {
+        key: row.name, doc, row, searchQuery, count, position: start + i + 1,
+        height: windowed ? stride - 5 : undefined,
+      }))
+      const empty = h('div', { style: { fontSize: '12px', opacity: 0.7, padding: '8px 2px' } },
+        '未找到包含「' + doc.nodeSearch + '」的节点')
+      return h('div', {
+        ref: viewport, 'data-node-list': showSearch ? 'scrollable' : 'flat',
+        'data-compact': compact ? 'true' : undefined, role: 'list', 'aria-label': '节点优先级',
+        onScroll: windowed ? e => setFirst(Math.floor(e.currentTarget.scrollTop / stride)) : undefined,
+        style: showSearch ? { maxHeight: '360px', overflowY: 'auto', overflowAnchor: 'none', paddingRight: '4px' } : undefined,
+      }, h('div', { style: {
+        display: 'grid', gap: '5px', minWidth: 0,
+        paddingTop: start * stride, paddingBottom: (count - end) * stride,
+      } }, count ? rows : empty))
+    }
+
+    function NodeRow({ doc, row, searchQuery, position, count, height }) {
+      const { name, origIdx, enabled, rank } = row
+      const meta = doc.byName.get(name)
+      const preview = doc.orderView
+      const proxyLocked = doc.networkBusy
+      const isActive = doc.clash.activeNode === name
+      const isDragging = doc.dragName === name
+      const isDragOver = doc.dragOverIndex === origIdx && !isDragging
+      const delayVal = meta.delay || 0
+      const delayOk = meta.failed ? false : delayVal > 0 ? true : undefined
+      const delayText = meta.failed ? '不可达' : delayVal ? delayVal + 'ms' : '—'
+      const delayTooltip = '单击测试该节点到 ChatGPT 的延迟'
+      const canDrag = !preview && !searchQuery && !proxyLocked
+
+      return h('div', {
+        role: 'listitem', 'aria-posinset': position, 'aria-setsize': count,
+        className: 'dsh-gpt-node-row',
+        'data-dragging': isDragging ? 'true' : undefined,
+        draggable: canDrag,
+        onDragStart: canDrag ? (e) => {
+          try {
+            e.dataTransfer?.setData?.('text/plain', name)
+            if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
+          } catch {}
+          doc.setDragName(name)
+        } : undefined,
+        onDragOver: canDrag ? (e) => {
+          if (doc.dragName === null) return
+          e.preventDefault?.()
+          if (doc.dragOverIndex !== origIdx) doc.setDragOverIndex(origIdx)
+        } : undefined,
+        onDragLeave: canDrag ? (e) => {
+          if (e.currentTarget && e.relatedTarget && typeof e.currentTarget.contains === 'function' && e.currentTarget.contains(e.relatedTarget)) return
+          if (doc.dragOverIndex === origIdx) doc.setDragOverIndex(null)
+        } : undefined,
+        onDrop: canDrag ? (e) => {
+          e.preventDefault?.()
+          // A drop from another window must never reorder the list.
+          const fromIdx = doc.nodeOrder.indexOf(doc.dragName)
+          if (fromIdx >= 0 && fromIdx !== origIdx) doc.moveItem(fromIdx, origIdx)
+          doc.setDragName(null)
+          doc.setDragOverIndex(null)
+        } : undefined,
+        onDragEnd: () => { doc.setDragName(null); doc.setDragOverIndex(null) },
+        style: {
+          display: 'grid', height, boxSizing: 'border-box', minWidth: 0,
+          gridTemplateColumns: '16px 28px 18px minmax(0, 1fr) auto auto',
+          alignItems: 'center',
+          gap: '8px',
+          padding: '6px 9px',
+          borderRadius: '7px',
+          border: isDragging
+            ? `1px dashed ${COLOR_INFO}`
+            : isDragOver
+              ? `1px solid ${COLOR_OK}`
+              : isActive
+                ? '1px solid rgba(63,185,80,0.45)'
+                : '1px solid rgba(128,128,128,0.16)',
+          background: isDragging
+            ? 'rgba(88,166,255,0.12)'
+            : isActive
+              ? 'rgba(63,185,80,0.08)'
+              : 'rgba(128,128,128,0.04)',
+          opacity: isDragging ? 0.72 : (enabled ? 1 : 0.48),
+          cursor: canDrag ? 'grab' : 'default',
+          transition: 'border-color 120ms ease, background-color 120ms ease, opacity 120ms ease',
+        },
+      },
+        h('span', { title: preview ? '退出预览后可拖动排序' : searchQuery ? '清空搜索词后可拖动排序' : '拖动调整优先级', style: { fontSize: '12px', opacity: canDrag ? 0.45 : 0.2, userSelect: 'none' } }, '⋮⋮'),
+        h('span', {
+          style: {
+            fontSize: '11px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
+            opacity: enabled ? 0.8 : 0.5, textAlign: 'center',
+          },
+        }, enabled ? `#${rank}` : '跳过'),
+        h('input', {
+          type: 'checkbox',
+          checked: enabled,
+          disabled: !!preview || isActive || proxyLocked, 'aria-label': '自动切换 ' + name,
+          title: enabled ? '参与自动故障切换' : '已排除（不参与自动切换）',
+          onChange: () => doc.toggleNodeEnabled(name),
+          style: { cursor: 'pointer', margin: 0 },
+        }),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
+          h('span', { title: name, style: { fontSize: '12px', fontWeight: isActive ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, name),
+          isActive && h('span', {
+            style: {
+              fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+              background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, flexShrink: 0,
+            },
+          }, '当前'),
+          meta.type && h('span', { className: 'dsh-gpt-node-type',
+            style: {
+              fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+              background: 'rgba(128,128,128,0.16)', opacity: 0.72, flexShrink: 0,
+            },
+          }, meta.type)),
+        h('button', {
+          type: 'button', disabled: !enabled || proxyLocked, 'aria-label': '测速 ' + name,
+          onClick: () => doc.measure(name),
+          title: delayTooltip,
+          style: {
+            border: 'none', background: 'transparent', cursor: enabled ? 'pointer' : 'default', padding: 0,
+            fontSize: '11px', fontVariantNumeric: 'tabular-nums',
+            color: delayColor(delayVal, delayOk), minWidth: '44px', textAlign: 'right',
+          },
+        }, delayText),
+        h('div', { className: 'dsh-gpt-node-actions', style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+          !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '上移', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, origIdx - 1), style: miniBtnStyle(origIdx === 0) }, '↑'),
+          !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '下移', disabled: origIdx === doc.nodeOrder.length - 1, onClick: () => doc.moveItem(origIdx, origIdx + 1), style: miniBtnStyle(origIdx === doc.nodeOrder.length - 1) }, '↓'),
+          !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '置顶', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, 0), style: miniBtnStyle(origIdx === 0) }, '顶'),
+          h('button', {
+            type: 'button',
+            className: 'dsh-gpt-btn',
+            disabled: isActive || !enabled || proxyLocked,
+            onClick: () => doc.handleSelectNode(name),
+            style: { ...miniBtnStyle(isActive || !enabled || proxyLocked), minWidth: '42px', textAlign: 'center' },
+          }, doc.switchingNode === name ? '…' : '切换')))
+    }
+
     function ClashPolicyBody({ doc }) {
       const clash = doc.clash
       const ps = doc.proxySettings
@@ -924,134 +1101,7 @@ window.__ModuleLoader__.load({
             ? h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
               clash.error || '未读到独享节点，请先诊断连接或同步本机 Clash 节点。')
             : h('div', null,
-              h('div', {
-                'data-node-list': showSearch ? 'scrollable' : 'flat',
-                style: {
-                  display: 'grid', gap: '5px',
-                  ...(showSearch ? { maxHeight: '360px', overflowY: 'auto', paddingRight: '4px' } : {}),
-                },
-              },
-                visibleNodes.length === 0
-                  ? h('div', { style: { fontSize: '12px', opacity: 0.6, padding: '8px 2px' } }, `未找到包含「${doc.nodeSearch}」的节点`)
-                  : visibleNodes.map(({ name, origIdx, enabled, rank }) => {
-                    const meta = doc.nodeMetaByName.get(name) ?? {}
-                    const isActive = clash.activeNode === name
-                    const isDragging = doc.dragName === name
-                    const isDragOver = doc.dragOverIndex === origIdx && !isDragging
-                    const tested = doc.delayMap[name]
-                    const delayVal = tested ? tested.delayMs : (meta.delay || 0)
-                    const delayOk = tested ? tested.ok : (meta.delay > 0 ? true : undefined)
-                    const delayText = tested
-                      ? (tested.ok ? `${tested.delayMs}ms` : '不可达')
-                      : (meta.delay > 0 ? `${meta.delay}ms` : '—')
-                    const delayTooltip = '单击测试该节点到 ChatGPT 的延迟'
-                    const canDrag = !preview && !searchQuery && !proxyLocked
-
-                    return h('div', {
-                      key: name,
-                      className: 'dsh-gpt-node-row',
-                      'data-dragging': isDragging ? 'true' : undefined,
-                      draggable: canDrag,
-                      onDragStart: canDrag ? (e) => {
-                        try {
-                          e.dataTransfer?.setData?.('text/plain', name)
-                          if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move'
-                        } catch {}
-                        doc.setDragName(name)
-                      } : undefined,
-                      onDragOver: canDrag ? (e) => {
-                        if (doc.dragName === null) return
-                        e.preventDefault?.()
-                        if (doc.dragOverIndex !== origIdx) doc.setDragOverIndex(origIdx)
-                      } : undefined,
-                      onDragLeave: canDrag ? (e) => {
-                        if (e.currentTarget && e.relatedTarget && typeof e.currentTarget.contains === 'function' && e.currentTarget.contains(e.relatedTarget)) return
-                        if (doc.dragOverIndex === origIdx) doc.setDragOverIndex(null)
-                      } : undefined,
-                      onDrop: canDrag ? (e) => {
-                        e.preventDefault?.()
-                        // A drop from another window must never reorder the list.
-                        const fromIdx = doc.nodeOrder.indexOf(doc.dragName)
-                        if (fromIdx >= 0 && fromIdx !== origIdx) doc.moveItem(fromIdx, origIdx)
-                        doc.setDragName(null)
-                        doc.setDragOverIndex(null)
-                      } : undefined,
-                      onDragEnd: () => { doc.setDragName(null); doc.setDragOverIndex(null) },
-                      style: {
-                        display: 'grid',
-                        gridTemplateColumns: '16px 28px 18px minmax(0, 1fr) auto auto',
-                        alignItems: 'center',
-                        gap: '8px',
-                        padding: '6px 9px',
-                        borderRadius: '7px',
-                        border: isDragging
-                          ? `1px dashed ${COLOR_INFO}`
-                          : isDragOver
-                            ? `1px solid ${COLOR_OK}`
-                            : isActive
-                              ? '1px solid rgba(63,185,80,0.45)'
-                              : '1px solid rgba(128,128,128,0.16)',
-                        background: isDragging
-                          ? 'rgba(88,166,255,0.12)'
-                          : isActive
-                            ? 'rgba(63,185,80,0.08)'
-                            : 'rgba(128,128,128,0.04)',
-                        opacity: isDragging ? 0.72 : (enabled ? 1 : 0.48),
-                        cursor: canDrag ? 'grab' : 'default',
-                        transition: 'border-color 120ms ease, background-color 120ms ease, opacity 120ms ease',
-                      },
-                    },
-                      h('span', { title: preview ? '退出预览后可拖动排序' : searchQuery ? '清空搜索词后可拖动排序' : '拖动调整优先级', style: { fontSize: '12px', opacity: canDrag ? 0.45 : 0.2, userSelect: 'none' } }, '⋮⋮'),
-                      h('span', {
-                        style: {
-                          fontSize: '11px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
-                          opacity: enabled ? 0.8 : 0.5, textAlign: 'center',
-                        },
-                      }, enabled ? `#${rank}` : '跳过'),
-                      h('input', {
-                        type: 'checkbox',
-                        checked: enabled,
-                        disabled: !!preview || isActive || proxyLocked, 'aria-label': '自动切换 ' + name,
-                        title: enabled ? '参与自动故障切换' : '已排除（不参与自动切换）',
-                        onChange: () => doc.toggleNodeEnabled(name),
-                        style: { cursor: 'pointer', margin: 0 },
-                      }),
-                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flexWrap: 'wrap' } },
-                        h('span', { title: name, style: { fontSize: '12px', fontWeight: isActive ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, name),
-                        isActive && h('span', {
-                          style: {
-                            fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
-                            background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, flexShrink: 0,
-                          },
-                        }, '当前'),
-                        meta.type && h('span', {
-                          style: {
-                            fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
-                            background: 'rgba(128,128,128,0.16)', opacity: 0.72, flexShrink: 0,
-                          },
-                        }, meta.type)),
-                      h('button', {
-                        type: 'button', disabled: !enabled || proxyLocked, 'aria-label': '测速 ' + name,
-                        onClick: () => doc.measure(name),
-                        title: delayTooltip,
-                        style: {
-                          border: 'none', background: 'transparent', cursor: enabled ? 'pointer' : 'default', padding: 0,
-                          fontSize: '11px', fontVariantNumeric: 'tabular-nums',
-                          color: delayColor(delayVal, delayOk), minWidth: '44px', textAlign: 'right',
-                        },
-                      }, delayText),
-                      h('div', { className: 'dsh-gpt-node-actions', style: { display: 'flex', alignItems: 'center', gap: '4px' } },
-                        !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '上移', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, origIdx - 1), style: miniBtnStyle(origIdx === 0) }, '↑'),
-                        !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '下移', disabled: origIdx === doc.nodeOrder.length - 1, onClick: () => doc.moveItem(origIdx, origIdx + 1), style: miniBtnStyle(origIdx === doc.nodeOrder.length - 1) }, '↓'),
-                        !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '置顶', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, 0), style: miniBtnStyle(origIdx === 0) }, '顶'),
-                        h('button', {
-                          type: 'button',
-                          className: 'dsh-gpt-btn',
-                          disabled: isActive || !enabled || proxyLocked,
-                          onClick: () => doc.handleSelectNode(name),
-                          style: { ...miniBtnStyle(isActive || !enabled || proxyLocked), minWidth: '42px', textAlign: 'center' },
-                        }, doc.switchingNode === name ? '…' : '切换')))
-                  })),
+              h(NodeTable, { key: preview + ':' + searchQuery, doc, visibleNodes, showSearch, searchQuery }),
               !preview && h('div', { style: { fontSize: '11px', opacity: 0.62, marginTop: '6px' } },
                 searchQuery
                   ? '清空搜索后可拖动排序。↑/↓/顶 按完整列表调整并自动保存。'
@@ -1065,7 +1115,8 @@ window.__ModuleLoader__.load({
       return match ? Number(match[1].replace(/,/g, '')) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] || 1) : NaN
     }
 
-    function ContextSection({ doc, selectedModel }) {
+    function ContextSection({ doc, useSessions, directories }) {
+      const selectedModel = useSelectedModel(useSessions, directories)
       const [draft, setDraft] = React.useState(null)
       const saved = doc.current?.contextSettings ?? doc.info?.contextSettings
       const { mode, contextWindow, catalogMaximum, byModel } = saved || {}
@@ -1123,7 +1174,7 @@ window.__ModuleLoader__.load({
         tip = 'Codex 回报的可用窗口小于设定值，已按实际窗口调整。'
       }
       return h(CollapsibleSection, { id: 'context', title: '上下文窗口', summary, summaryColor: dirty ? COLOR_WARN : undefined },
-        !saved ? h(NoticeBox, { notice: doc.loadError || (doc.info ? '请热重载 ChatGPT 插件以启用上下文设置。' : '正在读取上下文设置…') })
+        () => !saved ? h(NoticeBox, { notice: doc.loadError || (doc.info ? '请热重载 ChatGPT 插件以启用上下文设置。' : '正在读取上下文设置…') })
           : h('div', { style: { display: 'grid', gap: '9px', fontSize: '12px' } },
             h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center', flexWrap: 'wrap' } },
               h('select', {
@@ -1289,19 +1340,8 @@ window.__ModuleLoader__.load({
       const current = data && (!info || data.sampledAt > info.sampledAt) ? data : info
       const route = current?.route || {}
       const fallbackUsed = route.fallbackUsed ?? info?.sharedFallback
-      const nodes = info?.nodes || []
-      const nodeOrder = mergeOrderedNodes(nodes, info?.nodePriority)
-      const disabledSet = new Set(nodes.filter(n => n.disabled).map(n => n.name))
-      const nodeMetaByName = new Map(nodes.map(n => [n.name, n]))
-      const delayMap = Object.create(null)
-      for (const node of nodes) {
-        if (node.failed || node.delay) delayMap[node.name] = { ok: !node.failed, delayMs: node.delay }
-      }
+      const { nodes, nodeOrder, disabledSet, byName, viewOrder } = React.useMemo(() => nodeIndex(info, orderView), [info, orderView])
       const priority = (order, disabled = disabledSet) => act('priority', { order, disabled: [...disabled] })
-      // Keep live routing tied to saved priority until the preview is applied.
-      const latency = name => !disabledSet.has(name) && delayMap[name]?.ok ? delayMap[name].delayMs : Infinity
-      const viewOrder = orderView === 'delay' ? [...nodeOrder].sort((a, b) => latency(a) - latency(b))
-        : orderView === 'default' ? nodes.map(n => n.name) : nodeOrder
       const proxyMode = editing ? 'custom' : info?.mode
       const label = loadError ? '线路待确认'
         : [route.actual || data?.network, route.activeNode].filter(Boolean).join(' · ') || '线路待确认'
@@ -1333,10 +1373,10 @@ window.__ModuleLoader__.load({
         switchNotice = { kind: refreshing ? 'info' : connected ? 'ok' : 'warn', text: selection.text +
           (refreshing ? '，正在验证 ChatGPT 登录…' : connected ? '，已验证 ChatGPT 登录。' : '，ChatGPT 登录尚未确认。') }
       }
-      const alternatives = nodeOrder.filter(name => name !== activeNode && !disabledSet.has(name))
+      const eligible = name => name !== activeNode && !disabledSet.has(name)
       const alternate = action !== 'select' && (slow || retryRoute) &&
         info?.mode === 'clash_isolated' && !fallbackUsed && !loadError &&
-        (alternatives.find(name => name !== selection?.node) || alternatives[0])
+        (nodeOrder.find(name => name !== selection?.node && eligible(name)) || nodeOrder.find(eligible))
       const checking = slow ? '连接检查仍在进行，最多等待 ' + STATUS_TIMEOUT_MS / 1000 + ' 秒。可点击「立即诊断」。'
         : current?.runtime?.connected ? label + ' · 正在验证 ChatGPT 登录、模型和额度…' : '正在启动本机 Codex…'
       return {
@@ -1382,7 +1422,7 @@ window.__ModuleLoader__.load({
           activeNode: !loadError && activeNode,
           isolated: true, version: route.core?.version, mixedPort: route.core?.port,
         },
-        nodeOrder, disabledSet, nodeMetaByName, delayMap, nodeSearch, setNodeSearch,
+        nodeOrder, disabledSet, byName, nodeSearch, setNodeSearch,
         dragName, setDragName, dragOverIndex, setDragOverIndex,
         syncBusy: action === 'sync', testingNodes: action === 'measureAll', reloadingNodes: action === 'read',
         switchingNode: action === 'select' ? pending.node : '',
@@ -1432,10 +1472,74 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(listener => store?.subscribe(listener) ?? (() => {}), read, read)
     }
 
+    function ModelsSection({ doc, data, busy, error, useSessions, directories }) {
+      const selectedModel = useSelectedModel(useSessions, directories)
+      const displayModels = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
+      const activeModel = selectedModel && displayModels.find(model => model.id === selectedModel)
+      const modelsSummary = !data ? busy ? '正在读取 · Codex' : '未能读取模型'
+        : displayModels.length + ' 个模型 · ' + (activeModel ? '当前 ' + activeModel.name : '动态拉取 · Codex')
+      const modelsNotice = error ? { kind: 'error', text: error } : null
+      return h(CollapsibleSection, {
+        id: 'models',
+        title: '模型列表',
+        summary: modelsSummary,
+        summaryColor: modelsNotice?.kind === 'error' ? COLOR_ERR : undefined,
+
+        action: h('button', {
+          type: 'button',
+          className: 'dsh-gpt-btn',
+          onClick: () => refresh(true),
+          disabled: doc.busy,
+          style: miniBtnStyle(doc.busy),
+        }, busy ? '拉取中…' : '刷新模型'),
+      },
+        () => h('div', { style: { display: 'grid', gap: '8px' } },
+          modelsNotice && h(NoticeBox, { notice: modelsNotice }),
+          displayModels.length > 0
+            ? h('div', { style: { display: 'grid', gap: '7px' } },
+              h('div', { style: { fontSize: '11px', opacity: 0.7 } }, '请在对话的模型菜单中切换模型和思考强度。'),
+              displayModels.map((model) => h('div', {
+                key: `${model.provider ?? ''}-${model.id}`,
+                style: {
+                  display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+                  gap: '10px', flexWrap: 'wrap', padding: '8px 10px',
+                  borderRadius: '8px', border: '1px solid rgba(128,128,128,0.16)',
+                  background: 'rgba(128,128,128,0.04)',
+                },
+              },
+                h('div', { style: { minWidth: 0 } },
+                  h('div', { style: { fontSize: '12px', fontWeight: 500, overflowWrap: 'anywhere' } }, model.name,
+                    model === activeModel && h('span', { 'data-current-model': model.id, style: {
+                      marginLeft: '6px', fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
+                      background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, whiteSpace: 'nowrap',
+                    } }, '当前')),
+                  h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '1px', overflowWrap: 'anywhere' } }, model.id)),
+                h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                  (model.efforts ?? []).length > 0
+                    ? model.efforts.map((effort) => {
+                      const isDefault = effort === model.defaultEffort
+                      const effortText = ({ xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' })[effort] || effort
+                      return h('span', {
+                        key: effort,
+                        title: isDefault ? `上游默认思考强度（${effort}）` : (effortText !== effort ? effort : undefined),
+                        style: {
+                          fontSize: '11px', padding: '1px 7px', borderRadius: '999px',
+                          background: isDefault ? 'rgba(88,166,255,0.18)' : 'rgba(128,128,128,0.16)',
+                          border: isDefault ? '1px solid rgba(88,166,255,0.45)' : '1px solid transparent',
+                          opacity: isDefault ? 0.95 : 0.8,
+                        },
+                      }, isDefault ? effortText + ' · 默认' : effortText)
+                    })
+                    : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
+            : h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
+              busy
+                ? '正在从上游动态发现模型列表…'
+                : '暂无可用模型（可点击右上角「刷新模型」重新拉取）。')))
+    }
+
     function Panel({ useSessions, directories }) {
       useMinuteTick()
       const state = useStatus()
-      const selectedModel = useSelectedModel(useSessions, directories)
       const { busy, data, error, at } = state
       const doc = useDoctorController(state)
       const { route, current, proxySettings: ps, loadError: doctorLoadError, reload: loadDoctor } = doc
@@ -1448,13 +1552,6 @@ window.__ModuleLoader__.load({
       const headerTimeText = error ? at ? '上次成功 ' + shortTime(at) : '检查未通过' : ago(at)
       const manualRefreshing = doc.busy
       const manualRefresh = async () => { await refresh(true); await loadDoctor() }
-      const displayModels = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
-      const activeModel = selectedModel && displayModels.find(model => model.id === selectedModel)
-      const modelsSummary = !data ? busy ? '正在读取 · Codex' : '未能读取模型'
-        : displayModels.length + ' 个模型 · ' + (activeModel ? '当前 ' + activeModel.name : '动态拉取 · Codex')
-      const modelsBusy = busy
-      const refreshModelsNow = () => refresh(true)
-      const modelsNotice = error ? { kind: 'error', text: error } : null
       const logsSummary = doc.history.length + ' 条记录'
       const system = ps.systemProxy.enabled
       const clashSummary = ps.effective.label + (system == null ? '' : system ? ' · 系统代理已开' : ' · 系统代理已关')
@@ -1462,7 +1559,6 @@ window.__ModuleLoader__.load({
       const windows = data?.windows || []
       const loadingQuota = !data && !error
       const hasGoodQuota = windows.length > 0
-      const forceRefreshQuota = refreshModelsNow
       const header = h('div', {
         style: {
           display: 'flex', justifyContent: 'space-between', alignItems: 'center',
@@ -1514,7 +1610,7 @@ window.__ModuleLoader__.load({
                 h('span', { style: { fontSize: '12px', opacity: 0.85, minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' } },
                   error ? state.loginRejected ? '重新登录后刷新额度。' : '连接恢复后可查看额度。'
                     : '暂时读不到订阅额度，仍可尝试发送消息。'),
-                !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: forceRefreshQuota, disabled: manualRefreshing, style: miniBtnStyle(manualRefreshing) }, manualRefreshing ? '刷新中…' : '重试读取'))
+                !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true), disabled: manualRefreshing, style: miniBtnStyle(manualRefreshing) }, manualRefreshing ? '刷新中…' : '重试读取'))
               : h('div', { 'data-quota-windows': windows.length, style: { display: 'grid', gap: '10px',
                 gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))' } },
                 windows.map((w, i) => h(WindowCard, {
@@ -1529,15 +1625,15 @@ window.__ModuleLoader__.load({
 
         /* 3. Secondary / verbose sections collapsed by default */
         h('div', { 'data-section': 'collapsibles', style: { display: 'grid', gap: '8px', marginTop: '16px' } },
-          h(ContextSection, { doc, selectedModel }),
+          h(ContextSection, { doc, useSessions, directories }),
           /* Repair & diagnostic log — hidden by default */
           h(CollapsibleSection, {
             id: 'logs',
             title: '排查日志',
             summary: logsSummary,
-            defaultOpen: false,
+
           },
-            doc.history.length > 0
+            () => doc.history.length > 0
               ? h('div', { style: { display: 'grid', gap: '6px' } },
                 doc.history.map((item, i) => h('div', {
                   key: `${item.at}-${i}`,
@@ -1559,67 +1655,11 @@ window.__ModuleLoader__.load({
             title: '代理与节点优先级',
             summary: clashSummary,
             summaryColor: ps?.effective?.error ? COLOR_ERR : (ps?.effective?.fallbackUsed ? COLOR_WARN : undefined),
-            defaultOpen: false,
+
           }, doc.info ? h(ClashPolicyBody, { doc })
             : h(NoticeBox, { notice: doctorLoadError || '正在读取代理设置…' })),
 
-          /* Models list — hidden by default */
-          h(CollapsibleSection, {
-            id: 'models',
-            title: '模型列表',
-            summary: modelsSummary,
-            summaryColor: modelsNotice?.kind === 'error' ? COLOR_ERR : undefined,
-            defaultOpen: false,
-            action: h('button', {
-              type: 'button',
-              className: 'dsh-gpt-btn',
-              onClick: refreshModelsNow,
-              disabled: doc.busy,
-              style: miniBtnStyle(doc.busy),
-            }, modelsBusy ? '拉取中…' : '刷新模型'),
-          },
-            h('div', { style: { display: 'grid', gap: '8px' } },
-              modelsNotice && h(NoticeBox, { notice: modelsNotice }),
-              displayModels.length > 0
-                ? h('div', { style: { display: 'grid', gap: '7px' } },
-                  h('div', { style: { fontSize: '11px', opacity: 0.7 } }, '请在对话的模型菜单中切换模型和思考强度。'),
-                  displayModels.map((model) => h('div', {
-                    key: `${model.provider ?? ''}-${model.id}`,
-                    style: {
-                      display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                      gap: '10px', flexWrap: 'wrap', padding: '8px 10px',
-                      borderRadius: '8px', border: '1px solid rgba(128,128,128,0.16)',
-                      background: 'rgba(128,128,128,0.04)',
-                    },
-                  },
-                    h('div', { style: { minWidth: 0 } },
-                      h('div', { style: { fontSize: '12px', fontWeight: 500, overflowWrap: 'anywhere' } }, model.name,
-                        model === activeModel && h('span', { 'data-current-model': model.id, style: {
-                          marginLeft: '6px', fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
-                          background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, whiteSpace: 'nowrap',
-                        } }, '当前')),
-                      h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '1px', overflowWrap: 'anywhere' } }, model.id)),
-                    h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
-                      (model.efforts ?? []).length > 0
-                        ? model.efforts.map((effort) => {
-                          const isDefault = effort === model.defaultEffort
-                          const effortText = ({ xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' })[effort] || effort
-                          return h('span', {
-                            key: effort,
-                            title: isDefault ? `上游默认思考强度（${effort}）` : (effortText !== effort ? effort : undefined),
-                            style: {
-                              fontSize: '11px', padding: '1px 7px', borderRadius: '999px',
-                              background: isDefault ? 'rgba(88,166,255,0.18)' : 'rgba(128,128,128,0.16)',
-                              border: isDefault ? '1px solid rgba(88,166,255,0.45)' : '1px solid transparent',
-                              opacity: isDefault ? 0.95 : 0.8,
-                            },
-                          }, isDefault ? effortText + ' · 默认' : effortText)
-                        })
-                        : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
-                : h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
-                  modelsBusy
-                    ? '正在从上游动态发现模型列表…'
-                    : '暂无可用模型（可点击右上角「刷新模型」重新拉取）。'))),
+          h(ModelsSection, { doc, data, busy, error, useSessions, directories }),
 
           /* Connection & security details — hidden by default */
           h(CollapsibleSection, {
@@ -1627,9 +1667,9 @@ window.__ModuleLoader__.load({
             title: '连接与安全详情',
             summary: connSummary,
             summaryColor: route.warning || error ? COLOR_WARN : undefined,
-            defaultOpen: false,
+
           },
-            h('div', null,
+            () => h('div', null,
               h(Line, { label: '通路' }, '本机 Codex app-server · ' + (runtime?.connected ? '已连接' : '未连接')),
               h(Line, { label: '指令' }, '使用 DSH 系统指令，隔离 Codex 个人指令和内置工具'),
               h(Line, { label: '工具' }, '由 DSH 审批、执行并回传结果'),
@@ -1694,7 +1734,11 @@ window.__ModuleLoader__.load({
       '  background-color: var(--dsh-surface-elevated, var(--dsh-bg-primary, Canvas));',
       '  color: var(--dsh-text-primary, CanvasText);',
       '}',
-      '@media (max-width: 560px) {',
+      '.dsh-gpt-node-row .dsh-gpt-node-type { white-space: nowrap; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }',
+      '[data-node-list][data-compact] .dsh-gpt-node-row { grid-template-columns: 14px 32px 16px minmax(0, 1fr) auto !important; gap: 4px !important; }',
+      '[data-node-list][data-compact] .dsh-gpt-node-actions { grid-column: 1 / -1; justify-content: flex-end; }',
+      '[data-node-list][data-compact] .dsh-gpt-node-type { display: none; }',
+      '@media (max-width: 440px) {',
       '  .dsh-gpt-node-row { grid-template-columns: 14px 26px 16px minmax(0, 1fr) auto !important; }',
       '  .dsh-gpt-node-actions { grid-column: 1 / -1; justify-content: flex-end; }',
       '}',

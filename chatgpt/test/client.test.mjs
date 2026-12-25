@@ -81,6 +81,8 @@ async function mount(t, respond, timers = {}, host = {}) {
       if (!state[i] || deps.some((value, k) => value !== state[i][k])) effects.push(fn)
       state[i] = deps
     },
+    useLayoutEffect(fn, deps) { React.useEffect(fn, deps) },
+    useMemo(fn) { return fn() },
     useRef(initial) { return state[cursor++] ??= { current: initial } },
     useReducer(fn, initial) {
       const [value, set] = React.useState(initial)

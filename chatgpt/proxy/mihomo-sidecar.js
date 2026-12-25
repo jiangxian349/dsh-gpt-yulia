@@ -10,7 +10,7 @@
  */
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes, randomInt } from 'node:crypto'
-import { createSocket } from 'node:dgram'
+import { createRequire } from 'node:module'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { homedir } from 'node:os'
@@ -19,6 +19,7 @@ import { mihomoRequest } from './clash.js'
 import { probeProxyProtocol } from './gateway.js'
 import { addProviderSelector, providerRewriter } from './providers.js'
 
+const builtin = createRequire(import.meta.url)
 const STRIP_TOP_LEVEL_KEYS = new Set([
   'port', 'socks-port', 'redir-port', 'tproxy-port', 'mixed-port', 'listeners', 'inbounds',
   'external-controller', 'external-controller-tls', 'external-controller-unix', 'external-controller-pipe',
@@ -367,7 +368,7 @@ function probeMixedPort(candidate) {
     srv.once('error', reject)
     srv.listen(candidate, '127.0.0.1', () => {
       const { port } = srv.address()
-      const udp = createSocket('udp4')
+      const udp = builtin('node:dgram').createSocket('udp4')
       const finish = error => {
         udp.close()
         srv.close(() => error ? reject(error) : resolvePort(port))

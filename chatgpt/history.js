@@ -80,6 +80,19 @@ export function fingerprint(value) {
   return hashText(JSON.stringify(value))
 }
 
+// Validate the whole serialized prefix even when the host mutates an existing
+// message in place. Reuse the work for the next checkpoint, keeping only a
+// digest and the UTF-16 offset of the closing bracket between turns.
+export function historyStamp(messages, previous) {
+  const json = JSON.stringify(messages)
+  const end = json.length - 1
+  if (!previous) return { digest: hashText(json), end }
+  if (json[previous.end] !== ',') return
+  const hash = createHash('sha256').update(json.slice(0, previous.end))
+  if (hash.copy().update(']').digest('hex') !== previous.digest) return
+  return { digest: hash.update(json.slice(previous.end)).digest('hex'), end }
+}
+
 function toolAlias(name, used) {
   if (/^[A-Za-z0-9_-]{1,64}$/.test(name) && !used.has(name)) return name
   const cleaned = name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48)

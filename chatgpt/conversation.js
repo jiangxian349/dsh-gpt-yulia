@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { fingerprint, isCompactionCheckpointMessage, operationKey, toolCallIdOf, toolResult, turnInput } from './history.js'
+import { fingerprint, historyStamp, isCompactionCheckpointMessage, operationKey, toolCallIdOf, toolResult, turnInput } from './history.js'
 import { cancellable, failure, turnFailure } from './rpc.js'
 import { validatedSummary } from './summary.js'
 import { checkBudget } from './context.js'
@@ -35,12 +35,11 @@ export class Conversation {
   // response from another model requires replay from DSH's current history.
   extension(messages, signature, provider) {
     if (this.closed || this.compacted || signature !== this.signature || messages.length <= this.length) return
-    if (fingerprint(messages.slice(0, this.length)) !== this.prefix) return
-    const rest = messages.slice(this.length)
-    if (rest[0]?.role !== 'assistant') return
-    const assistant = rest.shift()
+    const assistant = messages[this.length]
+    if (assistant?.role !== 'assistant') return
     if (assistant?.source?.provider && assistant.source.provider !== provider) return
     if (assistant.source?.model && assistant.source.model !== this.windowConfig?.model) return
+    const rest = messages.slice(this.length + 1)
     if (rest.some(isCompactionCheckpointMessage)) return
     // The DSH reply may have been edited while a tool was running. Reuse
     // only when its visible text and ordered call IDs are still ours.
@@ -54,8 +53,10 @@ export class Conversation {
     if (fingerprint([text, ids]) !== this.answer) return
     if (this.calls.size) {
       if (rest.length !== this.calls.size || rest.some(m => m.role !== 'tool' || !this.calls.has(toolCallIdOf(m)))) return
-      if (new Set(rest.map(toolCallIdOf)).size === this.calls.size) return rest
-    } else if (rest.length && rest.every(m => ['user', 'system', 'developer'].includes(m.role))) return rest
+      if (new Set(rest.map(toolCallIdOf)).size !== this.calls.size) return
+    } else if (!rest.length || !rest.every(m => ['user', 'system', 'developer'].includes(m.role))) return
+    const stamp = historyStamp(messages, this.prefix)
+    if (stamp) return { delta: rest, stamp }
   }
 
   receive(event) {
@@ -166,10 +167,10 @@ export class Conversation {
     this.queue.length = 0
   }
 
-  async *step(messages, delta, attachments, effort, signal, { purpose, budget, firstTimeout, replayed, onUsage, onOutput, hostTokens } = {}) {
+  async *step(messages, delta, attachments, effort, signal, { purpose, budget, firstTimeout, replayed, onUsage, onOutput, hostTokens, stamp } = {}) {
     const compact = purpose === 'compaction'
     this.compacting = compact
-    this.prefix = fingerprint(messages)
+    this.prefix = stamp ?? historyStamp(messages)
     this.length = messages.length
     if (this.calls.size) {
       const replies = []

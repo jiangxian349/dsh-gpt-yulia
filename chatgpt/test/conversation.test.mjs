@@ -1,6 +1,30 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Conversation } from '../conversation.js'
+import { fingerprint, historyStamp } from '../history.js'
+
+test('extended history stamps match fresh serialization and reject in-place edits at every offset', () => {
+  const history = []
+  let previous
+  for (let i = 0; i < 40; i++) {
+    history.push({ role: 'user', content: [{ type: 'text', text: i + ' 🐦 引用 ],[ " \n' }] })
+    const stamp = historyStamp(history, previous)
+    assert.equal(stamp.digest, fingerprint(history))
+    assert.deepEqual(stamp, historyStamp(history))
+    previous = stamp
+  }
+  const next = [...history, { role: 'assistant', content: [] }]
+  for (const message of history) {
+    const block = message.content[0]
+    const old = block.text
+    for (const replacement of [old.replace('引用', '变更'), old.slice(2), old + ' longer']) {
+      block.text = replacement
+      assert.equal(historyStamp(next, previous), undefined)
+    }
+    block.text = old
+  }
+  assert.deepEqual(historyStamp(next, previous), historyStamp(next))
+})
 
 const prompt = [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]
 

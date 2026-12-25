@@ -1,8 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import http from 'node:http'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
+const builtin = createRequire(import.meta.url)
 const SPECIAL_NON_PROXY_TYPES = new Set(['Direct', 'Reject', 'RejectDrop', 'Compatible', 'Pass', 'PassRule'])
 const BUILT_INS = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS', 'PASS-RULE'])
 const PREFERRED_GROUP_PATTERN = /^(?:proxy|proxies|节点选择|🚀\s*节点选择|🔰\s*节点选择|手动切换|select|main)$/i
@@ -34,7 +35,7 @@ export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined,
     }
 
     const incomplete = () => finish(new Error('Mihomo 控制器响应中断。'))
-    const req = http.request(options, (res) => {
+    const req = builtin('node:http').request(options, (res) => {
       const chunks = []
       res.once('error', finish)
       res.once('aborted', incomplete)

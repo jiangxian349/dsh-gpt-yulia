@@ -4,7 +4,6 @@ import { AppServer, cancellable, describe, failure } from './rpc.js'
 import { completedOperations, extractSessionSystemPrompt, fingerprint, imageTarget, isInjectedUserMessage, operationKey, toolCatalog, trailingBatch } from './history.js'
 import { MAX_WINDOW, compactionHint, contextLimits, estimateText, historyWindow, hostEstimate, modelWindows, usableWindow, validWindow } from './context.js'
 import { Conversation } from './conversation.js'
-import { networkControl } from './network.js'
 
 export const inject = ['llm', 'connection']
 export const PROVIDER = 'chatgpt-yulia'
@@ -600,9 +599,9 @@ export class Runtime {
     this.assertAccount(epoch, rpc)
     const { messages, signature, budget } = request
     let session = this.sessions.get(key)
-    let delta = session?.extension(messages, signature, PROVIDER)
+    const extension = session?.extension(messages, signature, PROVIDER)
     let replayed
-    if (!delta) {
+    if (!extension) {
       this.drop(key)
       await this.reserveThread(signal)
       try {
@@ -619,10 +618,10 @@ export class Runtime {
         const completed = completedOperations(messages)
         if (completed.size) replayed = completed
       }
-      delta = messages
     }
     const first = this.config.firstTimeout === 0 ? this.config.timeout : this.config.firstTimeout ?? 45_000
-    const kind = yield* session.step(messages, delta, this.ctx.get?.('attachments'), reasoningEffort, signal, {
+    const kind = yield* session.step(messages, extension?.delta ?? messages, this.ctx.get?.('attachments'), reasoningEffort, signal, {
+      stamp: extension?.stamp,
       purpose, budget, replayed, hostTokens: request.hostTokens, firstTimeout: purpose === 'compaction' ? Math.max(first, 90_000) : first,
       onOutput: () => { state.emitted = true },
       onUsage: (usage, turnTokens) => {
@@ -670,7 +669,7 @@ export class Runtime {
       if (purpose === 'main' && !preparedWindow) this.lastModel = model
       const signature = fingerprint([model, system, tools, reasoningEffort, override])
       if (pending?.size && !batch.calls.length && !batch.results.length &&
-          current.prefix === fingerprint(messages.slice(0, current.length)) &&
+          current.prefix?.digest === fingerprint(messages.slice(0, current.length)) &&
           !messages.slice(current.length).some(m => m.role === 'user' && !isInjectedUserMessage(m))) {
         retain = true
         throw failure('INVALID_REQUEST', '上一批工具仍在等待结果，拒绝重复请求。')
@@ -849,6 +848,7 @@ export function apply(ctx) {
         }
         try {
           const body = await request.json().catch(() => ({}))
+          const { networkControl } = await import('./network.js')
           return Response.json(await networkControl(runtime, body || {}))
         } catch (error) {
           return Response.json({ ok: false, error: describe(error).message }, { status: 400 })
