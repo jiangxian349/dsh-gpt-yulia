@@ -103,7 +103,15 @@ window.__ModuleLoader__.load({
       }
       return () => {
         listeners.delete(listener)
-        if (!listeners.size) window.clearInterval(timer)
+        if (listeners.size) return
+        window.clearInterval(timer)
+        // StrictMode re-subscribes in the same turn. Keep a shared badge read
+        // alive until the last consumer has actually left.
+        Promise.resolve().then(() => {
+          if (listeners.size || !task) return
+          retireRefresh()
+          publish({ busy: false, at: 0 })
+        })
       }
     }
 
@@ -161,11 +169,11 @@ window.__ModuleLoader__.load({
 
     // Shared settings UI adapted from dsh-acp-yulia 5.10.2 (MIT, see LICENSE).
     /* ---------------- semantic theme tokens ---------------- */
-    const COLOR_OK = 'var(--dsh-color-success, var(--dsh-success, #3fb950))'
-    const COLOR_WARN = 'var(--dsh-color-warning, var(--dsh-warning, #d29922))'
-    const COLOR_ERR = 'var(--dsh-color-danger, var(--dsh-error, #f85149))'
-    const COLOR_INFO = 'var(--dsh-color-info, var(--dsh-accent, #58a6ff))'
-    const COLOR_MUTED = 'var(--dsh-text-muted, #8b8b8b)'
+    const COLOR_OK = 'var(--yg-ok)'
+    const COLOR_WARN = 'var(--yg-warn)'
+    const COLOR_ERR = 'var(--yg-err)'
+    const COLOR_MUTED = 'var(--yg-dim)'
+
     const MINUTE_TICK_MS = 60_000
 
     /* Shared module-level minute ticker for countdown & relative time labels */
@@ -197,15 +205,6 @@ window.__ModuleLoader__.load({
 
     function percent(value) {
       return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%` : '—'
-    }
-
-    function formatWindowLabel(bucket) {
-      const kind = String(bucket?.window ?? '').trim().toLowerCase()
-      const raw = String(bucket?.label ?? bucket?.name ?? '').trim()
-      if (kind === '5h' || /five\s*hour|5\s*h/i.test(raw)) return '五小时额度'
-      if (kind === 'weekly' || /week/i.test(raw)) return '周额度'
-      if (raw && !/[a-zA-Z]{3,}/.test(raw)) return raw
-      return '订阅额度'
     }
 
     function resetDescription(date) {
@@ -293,37 +292,7 @@ window.__ModuleLoader__.load({
     }
 
     /* ---------------- UI primitives ---------------- */
-    const card = {
-      borderRadius: '10px',
-      border: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.22))',
-      background: 'var(--dsh-surface-subtle, rgba(128,128,128,0.06))',
-      padding: '12px 14px',
-    }
-
-    const btnStyle = (disabled = false) => ({
-      fontSize: '12px',
-      padding: '4px 10px',
-      borderRadius: '7px',
-      border: '1px solid var(--dsh-border-default, rgba(128,128,128,0.3))',
-      background: 'transparent',
-      color: 'inherit',
-      cursor: disabled ? 'default' : 'pointer',
-      opacity: disabled ? 0.45 : 0.92,
-      whiteSpace: 'nowrap',
-    })
-
-    const miniBtnStyle = (disabled = false) => ({
-      fontSize: '11px',
-      padding: '2px 7px',
-      borderRadius: '5px',
-      border: '1px solid var(--dsh-border-default, rgba(128,128,128,0.26))',
-      background: 'transparent',
-      color: 'inherit',
-      cursor: disabled ? 'default' : 'pointer',
-      opacity: disabled ? 0.34 : 0.88,
-      lineHeight: 1.4,
-      whiteSpace: 'nowrap',
-    })
+    const miniButton = { fontSize: '12px', padding: '2px 7px', borderRadius: '6px' }
 
     function NoticeBox({ notice, action, style }) {
       if (!notice) return null
@@ -382,166 +351,101 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function Meter({ fraction }) {
-      const width = typeof fraction === 'number' && Number.isFinite(fraction) ? `${Math.max(0, Math.min(100, fraction * 100))}%` : '0%'
-      return h('div', {
-        style: {
-          height: '6px', borderRadius: '999px',
-          background: 'rgba(128,128,128,0.18)', overflow: 'hidden',
-        },
-      }, h('div', {
-        style: {
-          width, height: '100%', borderRadius: '999px',
-          background: accent(fraction), transition: 'width 240ms ease',
-        },
-      }))
+    // Keep controls native. The DSH client loads this file directly, so styles
+    // and vector paths are scoped to this plugin and need no external assets.
+    const icons = {
+      context: 'M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 10h8m-8 4h5',
+      logs: 'M4 12a8 8 0 1 0 2.3-5.7L4 9m0-5v5h5m3-1v4l3 2',
+      clash: 'M4.7 9A8 8 0 1 0 20 12a8 8 0 0 0-8-8m-5.7 2.3 4.2 4.2M6.3 6.3 6 3m.3 3.3L3 6M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0',
+      models: 'm12 3 9 4.5-9 4.4-9-4.4L12 3Zm-9 9 9 4.4 9-4.4M3 16.5l9 4.4 9-4.4',
+      connection: 'm12 3 8 3v5c0 4.8-3.3 8-8 10-4.7-2-8-5.2-8-10V6l8-3Zm-3.3 8.5 2.3 2.3 4.6-4.5',
+      chevron: 'm9 5 7 7-7 7',
+    }
+    function Icon({ name, size = 18 }) {
+      return h('svg', { width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': true, fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' },
+      h('path', { d: icons[name] }))
     }
 
-    function WindowCard({ title, bucket }) {
-      if (!bucket) return null
-      return h('div', { style: card },
-        h('div', { style: { fontSize: '12px', opacity: 0.68, marginBottom: '4px' } }, title),
-        h('div', {
-          style: {
-            fontSize: '26px', fontWeight: 600, letterSpacing: '-0.02em',
-            fontVariantNumeric: 'tabular-nums', marginBottom: '8px',
-            color: accent(bucket.remaining),
-          },
-        }, percent(bucket.remaining)),
-        h(Meter, { fraction: bucket.remaining }),
-        h('div', { style: { fontSize: '11px', opacity: 0.72, marginTop: '7px' } },
-          resetDescription(bucket.resetTime)),
-      )
+    function Meter({ fraction, label = '剩余输入预算' }) {
+      const value = Number.isFinite(fraction) ? Math.round(Math.max(0, Math.min(1, fraction)) * 100) : undefined
+      return h('div', { className: 'yg-meter', role: value == null ? undefined : 'meter',
+        'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': value },
+      h('div', { style: { width: (value ?? 0) + '%', background: accent(fraction) } }))
     }
 
-    function Line({ label, children, mono }) {
-      return h('div', {
-        style: {
-          display: 'grid', gridTemplateColumns: '88px 1fr', gap: '12px',
-          padding: '4px 0', alignItems: 'baseline', fontSize: '12px',
-        },
-      },
-        h('span', { style: { opacity: 0.6, flexShrink: 0 } }, label),
-        h('span', {
-          style: {
-            minWidth: 0,
-            overflowWrap: 'anywhere',
-            ...(mono ? { fontVariantNumeric: 'tabular-nums' } : {}),
-          },
-        }, children))
+    function WindowCard({ window: w }) {
+      const title = w.minutes === 300 ? '五小时额度' : w.minutes === 10080 ? '周额度'
+        : w.minutes ? period(w.minutes) + '额度' : '订阅额度'
+      const fraction = Number.isFinite(w.remaining) ? w.remaining / 100 : null
+      return h('div', { className: 'yg-window' },
+        h('span', { className: 'yg-period' }, title),
+        h('strong', { className: 'yg-value' }, percent(fraction)),
+        h(Meter, { fraction, label: title + '剩余' }),
+        h('span', { className: 'yg-reset' }, resetDescription(resetDate(w))))
     }
 
-    function SectionTitle({ children, action, marginTop = '16px' }) {
-      return h('div', {
-        style: {
-          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-          gap: '10px', flexWrap: 'wrap', margin: `${marginTop} 0 8px`,
-        },
-      },
-        h('h3', { style: { margin: 0, fontSize: '13px', fontWeight: 600, letterSpacing: '0.02em', opacity: 0.88 } }, children),
-        action ?? null)
+    function Line({ label, children }) {
+      return h('div', { className: 'yg-pair' },
+        h('span', null, label), h('span', null, children))
+    }
+
+    function SectionTitle({ children, action }) {
+      return h('div', { className: 'yg-section-title' },
+        h('h3', null, children), action ?? null)
     }
 
     function CollapsibleSection({ id, title, summary, summaryColor, action, children }) {
       const [open, setOpen] = React.useState(false)
-      const toggle = () => setOpen(prev => !prev)
-      return h('div', {
-        'data-collapsible': id,
-        'data-open': open ? 'true' : 'false',
-        style: {
-          borderRadius: '10px',
-          border: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.22))',
-          background: 'var(--dsh-surface-subtle, rgba(128,128,128,0.05))',
-          overflow: 'hidden',
-        },
-      },
-        h('div', {
-          style: {
-            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-            gap: '8px', padding: '4px 10px 4px 4px',
-          },
-        },
+      return h('div', { 'data-collapsible': id, 'data-open': String(open) },
+        h('div', { className: 'yg-disclosure' },
           h('button', {
-            type: 'button',
-            className: 'dsh-gpt-collapse-btn',
-            'aria-expanded': open ? 'true' : 'false',
-            onClick: toggle,
-            style: {
-              flex: 1, minWidth: 0,
-              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-              gap: '10px', padding: '7px 8px', border: 'none', borderRadius: '7px',
-              background: 'transparent', color: 'inherit', cursor: 'pointer', textAlign: 'left',
-            },
+            type: 'button', className: 'dsh-gpt-collapse-btn', 'aria-expanded': String(open),
+            onClick: () => setOpen(prev => !prev),
           },
-            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: '13px', fontWeight: 600, flexShrink: 0 } },
-              h('span', { style: { fontSize: '11px', opacity: 0.65, width: '10px', display: 'inline-block' } }, open ? '▾' : '▸'),
-              h('span', null, title)),
-            summary && h('span', {
-              title: typeof summary === 'string' ? summary : undefined,
-              style: {
-                fontSize: '11px', opacity: summaryColor ? 0.95 : 0.62,
-                color: summaryColor || 'inherit',
-                minWidth: 0,
-                overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-              },
-            }, summary)),
-          action && h('div', {
-            style: { display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 },
-            onClick: (e) => { e.stopPropagation() },
-          }, action)),
-        open && h('div', {
-          style: {
-            borderTop: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.14))',
-            padding: '12px 14px',
-          },
-        }, typeof children === 'function' ? children() : children))
+          h(Icon, { name: id }),
+          h('span', { className: 'yg-disclosure-label' }, title),
+          summary && h('span', { className: 'yg-disclosure-summary', title: typeof summary === 'string' ? summary : undefined,
+            style: summaryColor ? { color: summaryColor } : undefined }, summary),
+          h(Icon, { name: 'chevron', size: 14 })),
+          action && h('div', { className: 'yg-side-action' }, action)),
+        open && h('div', { className: 'yg-detail' }, typeof children === 'function' ? children() : children))
     }
 
     function TopDiagnosisSection({ doc, doctorLoadError, onReloadDoctor }) {
       const report = doc.report
-      const layers = (report?.layers || []).map(layer => [layer.label, layer])
       const showReport = report && !doc.previousReport
       const statusTone = showReport ? (report.ok ? COLOR_OK : COLOR_WARN) : doc.tone
       const summaryText = showReport ? report.summary : doc.summary
       return h('div', { 'data-section': 'diagnosis' },
         h(SectionTitle, {
-          marginTop: '14px',
           action: h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
             h('button', {
               type: 'button',
               className: 'dsh-gpt-btn',
               disabled: doc.networkBusy,
               onClick: () => doc.handleRunDoctor('check'),
-              style: btnStyle(doc.networkBusy),
             }, doc.runningAction === 'check' ? '诊断中…' : '立即诊断'),
             h('button', {
               type: 'button',
               className: 'dsh-gpt-btn',
               disabled: doc.networkBusy,
               onClick: () => doc.handleRunDoctor('repair'),
-              style: btnStyle(doc.networkBusy),
             }, doc.runningAction === 'repair' ? '修复中…' : '诊断并修复')),
         }, '诊断与修复'),
 
-        h('div', { style: { ...card, display: 'grid', gap: '8px' } },
-          h('div', {
-            style: {
-              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-              gap: '10px', flexWrap: 'wrap',
-            },
-          },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 } },
-              h(StatusDot, { color: statusTone, size: 8 }),
-              h('span', { style: { fontSize: '12px', opacity: 0.9, lineHeight: 1.45, minWidth: 0, overflowWrap: 'anywhere' } }, summaryText)),
-            report && h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 } },
-              h('span', { style: { fontSize: '11px', opacity: 0.65 } }, shortTime(report.at)),
+        h('div', { className: 'yg-diagnosis' },
+          h('div', { className: 'yg-health' },
+            h('div', { role: 'status' }, h(StatusDot, { color: statusTone }), h('span', null, summaryText)),
+            report && h('div', null,
+              h('span', { className: 'yg-updated' }, shortTime(report.at)),
               h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
                 'data-toggle': 'diagnosis-details',
                 'aria-expanded': doc.detailsOpen ? 'true' : 'false',
                 onClick: () => doc.setDetailsOpen((v) => !v),
-                style: miniBtnStyle(false),
+                style: miniButton,
               }, doc.detailsOpen ? '收起详情 ▴' : doc.previousReport ? '上次诊断 ▾' : '诊断详情 ▾'))),
 
           doctorLoadError && h(NoticeBox, {
@@ -550,7 +454,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'dsh-gpt-btn',
               onClick: () => { void onReloadDoctor() },
-              style: miniBtnStyle(false),
+              style: miniButton,
             }, '重试加载'),
           }),
 
@@ -560,7 +464,7 @@ window.__ModuleLoader__.load({
             action: doc.alternate && h('button', {
               type: 'button', className: 'dsh-gpt-btn', disabled: doc.networkBusy,
               onClick: () => doc.handleSelectNode(doc.alternate),
-              style: { ...miniBtnStyle(doc.networkBusy), maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' },
+              style: { ...miniButton, maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' },
             }, '切换到 ' + doc.alternate),
           }),
 
@@ -573,13 +477,7 @@ window.__ModuleLoader__.load({
             },
           },
             doc.previousReport && h('div', { style: { opacity: 0.72, fontSize: '12px' } }, '上次诊断 · ' + report.summary),
-            layers.map(([key, layer]) => h('div', {
-              key,
-              style: {
-                display: 'grid', gridTemplateColumns: '10px 120px 1fr',
-                gap: '8px', alignItems: 'baseline', fontSize: '12px',
-              },
-            },
+            (report.layers || []).map(layer => h('div', { key: layer.label, className: 'yg-layer' },
               h(StatusDot, { color: statusColor(layer.status), size: 7 }),
               h('span', { style: { opacity: 0.7 } }, layer.label),
               h('span', { style: { opacity: 0.9, minWidth: 0, overflowWrap: 'anywhere' } }, layer.detail || '—'))),
@@ -675,7 +573,11 @@ window.__ModuleLoader__.load({
       const delayVal = meta.delay || 0
       const delayOk = meta.failed ? false : delayVal > 0 ? true : undefined
       const delayText = meta.failed ? '不可达' : delayVal ? delayVal + 'ms' : '—'
-      const delayTooltip = '单击测试该节点到 ChatGPT 的延迟'
+      const moveButton = (title, direction, to) => h('button', {
+        type: 'button', title, className: 'dsh-gpt-btn', 'data-move': direction, 'aria-label': title + ' ' + name,
+        disabled: proxyLocked || to < 0 || to === origIdx || to >= doc.nodeOrder.length,
+        onClick: () => doc.moveItem(origIdx, to),
+      })
       const canDrag = !preview && !searchQuery && !proxyLocked
 
       return h('div', {
@@ -708,116 +610,155 @@ window.__ModuleLoader__.load({
           doc.setDragOverIndex(null)
         } : undefined,
         onDragEnd: () => { doc.setDragName(null); doc.setDragOverIndex(null) },
-        style: {
-          display: 'grid', height, boxSizing: 'border-box', minWidth: 0,
-          gridTemplateColumns: '16px 28px 18px minmax(0, 1fr) auto auto',
-          alignItems: 'center',
-          gap: '8px',
-          padding: '6px 9px',
-          borderRadius: '7px',
-          border: isDragging
-            ? `1px dashed ${COLOR_INFO}`
-            : isDragOver
-              ? `1px solid ${COLOR_OK}`
-              : isActive
-                ? '1px solid rgba(63,185,80,0.45)'
-                : '1px solid rgba(128,128,128,0.16)',
-          background: isDragging
-            ? 'rgba(88,166,255,0.12)'
-            : isActive
-              ? 'rgba(63,185,80,0.08)'
-              : 'rgba(128,128,128,0.04)',
-          opacity: isDragging ? 0.72 : (enabled ? 1 : 0.48),
-          cursor: canDrag ? 'grab' : 'default',
-          transition: 'border-color 120ms ease, background-color 120ms ease, opacity 120ms ease',
-        },
+        'data-active': isActive || undefined,
+        'data-drag-over': isDragOver || undefined,
+        'data-skipped': !enabled || undefined,
+        style: height ? { height } : undefined,
       },
-        h('span', { title: preview ? '退出预览后可拖动排序' : searchQuery ? '清空搜索词后可拖动排序' : '拖动调整优先级', style: { fontSize: '12px', opacity: canDrag ? 0.45 : 0.2, userSelect: 'none' } }, '⋮⋮'),
-        h('span', {
-          style: {
-            fontSize: '11px', fontWeight: 600, fontVariantNumeric: 'tabular-nums',
-            opacity: enabled ? 0.8 : 0.5, textAlign: 'center',
-          },
-        }, enabled ? `#${rank}` : '跳过'),
+        h('span', { className: 'yg-grip', 'aria-hidden': true,
+          title: preview ? '退出预览后可拖动排序' : searchQuery ? '清空搜索词后可拖动排序' : '拖动调整优先级' }),
+        h('span', { className: 'yg-rank' }, enabled ? '#' + rank : '跳过'),
         h('input', {
-          type: 'checkbox',
-          checked: enabled,
+          type: 'checkbox', checked: enabled,
           disabled: !!preview || isActive || proxyLocked, 'aria-label': '自动切换 ' + name,
           title: enabled ? '参与自动故障切换' : '已排除（不参与自动切换）',
           onChange: () => doc.toggleNodeEnabled(name),
-          style: { cursor: 'pointer', margin: 0 },
         }),
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
-          h('span', { title: name, style: { fontSize: '12px', fontWeight: isActive ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } }, name),
-          isActive && h('span', {
-            style: {
-              fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
-              background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, flexShrink: 0,
-            },
-          }, '当前'),
-          meta.type && h('span', { className: 'dsh-gpt-node-type',
-            style: {
-              fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
-              background: 'rgba(128,128,128,0.16)', opacity: 0.72, flexShrink: 0,
-            },
-          }, meta.type)),
+        h('div', { className: 'yg-node-name' },
+          h('span', { title: name }, name),
+          isActive && h('span', { className: 'yg-current' }, '当前'),
+          meta.type && h('span', { className: 'dsh-gpt-node-type' }, meta.type)),
         h('button', {
           type: 'button', disabled: !enabled || proxyLocked, 'aria-label': '测速 ' + name,
-          onClick: () => doc.measure(name),
-          title: delayTooltip,
-          style: {
-            border: 'none', background: 'transparent', cursor: enabled ? 'pointer' : 'default', padding: 0,
-            fontSize: '11px', fontVariantNumeric: 'tabular-nums',
-            color: delayColor(delayVal, delayOk), minWidth: '44px', textAlign: 'right',
-          },
-        }, delayText),
-        h('div', { className: 'dsh-gpt-node-actions', style: { display: 'flex', alignItems: 'center', gap: '4px' } },
-          !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '上移', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, origIdx - 1), style: miniBtnStyle(origIdx === 0) }, '↑'),
-          !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '下移', disabled: origIdx === doc.nodeOrder.length - 1, onClick: () => doc.moveItem(origIdx, origIdx + 1), style: miniBtnStyle(origIdx === doc.nodeOrder.length - 1) }, '↓'),
-          !preview && h('button', { type: 'button', className: 'dsh-gpt-btn', title: '置顶', disabled: origIdx === 0, onClick: () => doc.moveItem(origIdx, 0), style: miniBtnStyle(origIdx === 0) }, '顶'),
+          onClick: () => doc.measure(name), className: 'yg-latency', title: '测试 ' + name + ' 到 ChatGPT 的延迟',
+          style: { color: delayColor(delayVal, delayOk) },
+        }, doc.testingNode === name ? '测速中' : delayText),
+        h('div', { className: 'dsh-gpt-node-actions' },
+          !preview && moveButton('上移', 'up', origIdx - 1),
+          !preview && moveButton('下移', 'down', origIdx + 1),
+          !preview && moveButton('置顶', 'top', 0),
           h('button', {
-            type: 'button',
-            className: 'dsh-gpt-btn',
-            disabled: isActive || !enabled || proxyLocked,
-            onClick: () => doc.handleSelectNode(name),
-            style: { ...miniBtnStyle(isActive || !enabled || proxyLocked), minWidth: '42px', textAlign: 'center' },
-          }, doc.switchingNode === name ? '…' : '切换')))
+            type: 'button', className: 'dsh-gpt-btn', 'aria-label': '切换到 ' + name,
+            disabled: isActive || !enabled || proxyLocked, onClick: () => doc.handleSelectNode(name),
+          }, doc.switchingNode === name ? '切换中' : '切换')))
+    }
+
+    const proxyModes = [
+      ['clash_isolated', '独享节点', '独立运行，不依赖系统代理，也不会更改主 Clash 的节点。'],
+      ['clash_shared', '借用 Clash', '使用本机正在运行的 Clash，无需开启系统代理。'],
+      ['custom', '自定义代理', '支持 HTTP、HTTPS 和 SOCKS5。测试连通后再保存。'],
+      ['direct', '直连', '清除插件进程的代理环境变量，直接连接。'],
+      ['inherit', '沿用 Codex', '跟随本机 Codex 的网络设置。'],
+    ]
+    const stallPresets = [
+      ['20', '20 秒（快速）'], ['30', '30 秒'], ['45', '45 秒（推荐）'],
+      ['60', '60 秒'], ['90', '90 秒'], ['120', '120 秒'], ['0', '仅空闲超时'],
+    ]
+
+    function PolicySwitch({ title, help, checked, disabled, onChange }) {
+      return h('label', { className: 'yg-setting', 'data-disabled': disabled || undefined },
+        h('span', null, title, h('span', { className: 'yg-help' }, help)),
+        h('input', { className: 'yg-switch', type: 'checkbox', role: 'switch', 'aria-label': title,
+          checked, disabled, onChange: e => onChange(e.target.checked) }))
+    }
+
+    function RepairPolicy({ doc, isolated }) {
+      const value = String(doc.stallTimeoutSec)
+      const choices = stallPresets.some(([v]) => v === value) ? stallPresets
+        : [...stallPresets, [value, value + ' 秒（自定义）']]
+      return h('div', { className: 'yg-policy' },
+        h('div', { className: 'yg-subtitle' }, h('strong', null, '自动修复'), h(SaveStatusBadge, doc.policyStatus)),
+        h(PolicySwitch, { title: '无响应或报错时修复连接', help: '仅在尚未输出或交付工具时尝试。由 DSH 决定是否重试消息。',
+          checked: doc.doctorEnabled, onChange: doc.handleToggleDoctor }),
+        h('label', { className: 'yg-setting' },
+          h('span', null, '首响应超时', h('span', { className: 'yg-help' }, '关闭自动修复后仍生效。')),
+          h('select', { className: 'dsh-gpt-select', 'aria-label': '首响应超时', value, disabled: doc.networkBusy,
+            onChange: e => doc.handleStallTimeoutChange(e.target.value) },
+          choices.map(([v, label]) => h('option', { key: v, value: v }, label)))),
+        h(PolicySwitch, { title: '独享节点异常时自动切换', help: '按优先级尝试其他节点，保留原首选节点。',
+          checked: doc.clashEnabled, disabled: !doc.doctorEnabled, onChange: doc.handleToggleClash }),
+        isolated && h(PolicySwitch, { title: '独享节点不可用时借用 Clash', help: '关闭后启用严格独享，无法确认节点可用时停止转发。',
+          checked: doc.allowFallback, onChange: doc.handleFallback }))
+    }
+
+    function ProxyControls({ doc }) {
+      const ps = doc.proxySettings
+      const proxyLocked = doc.networkBusy
+      const customNeedsSave = Boolean(doc.customProxyUrl || doc.savedProxyMode !== 'custom')
+      const mode = proxyModes.find(([id]) => id === doc.proxyMode)
+      return h('div', { 'data-section': 'standalone-proxy' },
+        h('div', { className: 'yg-subtitle' }, h('strong', null, '代理模式'),
+          h('span', { className: 'yg-caption' }, ps.systemProxy.enabled != null &&
+            (ps.systemProxy.enabled ? '系统代理已开启' : '系统代理已关闭'))),
+        h('div', { className: 'yg-modes', role: 'group', 'aria-label': '代理模式' },
+          proxyModes.map(([id, label, description]) => h('button', {
+            key: id, type: 'button', 'data-proxy-mode': id, title: description,
+            'aria-pressed': String(doc.proxyMode === id), disabled: proxyLocked,
+            onClick: () => doc.handleProxyModeChange(id),
+          }, label))),
+        h('div', { className: 'yg-caption' }, mode?.[2]),
+        doc.proxyMode === 'custom' && h('div', { style: { display: 'grid', gap: '6px' } },
+          h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('input', {
+              type: 'password', autoComplete: 'off',
+              'data-input': 'custom-proxy-url', 'aria-label': '自定义代理地址',
+              value: doc.customProxyUrl,
+              placeholder: doc.maskedUrl ? '留空沿用 ' + doc.maskedUrl : '例如 http://127.0.0.1:7890',
+              disabled: proxyLocked,
+              onChange: (e) => doc.handleCustomProxyUrlChange(e.target.value),
+              onKeyDown: (e) => {
+                if (e.key === 'Enter' && !e.nativeEvent?.isComposing && !proxyLocked) {
+                  e.preventDefault?.()
+                  void doc.handleSaveCustomProxy()
+                }
+              },
+              style: {
+                flex: '1 1 220px', minWidth: '160px', fontSize: '12px', padding: '5px 9px',
+                borderRadius: '6px', border: '1px solid rgba(128,128,128,0.32)',
+                background: 'rgba(128,128,128,0.06)', color: 'inherit',
+              },
+            }),
+            customNeedsSave && h('span', {
+              'data-badge': 'custom-proxy-dirty',
+              style: {
+                fontSize: '10px', padding: '2px 7px', borderRadius: '999px',
+                background: 'rgba(210,153,34,0.18)', color: COLOR_WARN, fontWeight: 600, whiteSpace: 'nowrap',
+              },
+            }, '待保存'),
+            h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              disabled: proxyLocked,
+              onClick: () => { void doc.handleTestCustomProxy() },
+              style: miniButton,
+            }, doc.proxyTestBusy ? '测试中…' : '测试连通'),
+            h('button', {
+              type: 'button',
+              className: 'dsh-gpt-btn',
+              disabled: proxyLocked,
+              onClick: () => { void doc.handleSaveCustomProxy() },
+              style: miniButton,
+            }, doc.proxyBusy ? '生效中…' : '保存并生效'))),
+
+        ps.effective.warning && h(NoticeBox, {
+          notice: { kind: 'warn', text: ps.effective.warning },
+        }),
+
+        h(NoticeBox, { notice: doc.proxyNotice }))
     }
 
     function ClashPolicyBody({ doc }) {
-      const clash = doc.clash
-      const ps = doc.proxySettings
-      const modeOptions = [
-        { id: 'clash_isolated', label: '独享节点（推荐）', desc: '插件自建轻量独立通道：不用开系统代理、不改 Clash 全局节点，关掉 Clash 也能用。' },
-        { id: 'clash_shared', label: '借用后台 Clash', desc: '不用开系统代理、零额外进程，直接借用后台运行中的 Clash 混合端口。' },
-        { id: 'custom', label: '自定义代理', desc: '填写 v2rayN / sing-box / 公司代理等任意 HTTP / HTTPS / SOCKS5 地址，无需系统代理。' },
-        { id: 'direct', label: '直连', desc: '彻底清空插件代理环境变量，直接连网（适合软路由、全局透明代理或海外主机）。' },
-        { id: 'inherit', label: '沿用 Codex', desc: '沿用本机 Codex 的网络设置。' },
-      ]
-      const currentOption = modeOptions.find((m) => m.id === doc.proxyMode) ?? modeOptions[modeOptions.length - 1]
-      const sysEnabled = ps?.systemProxy?.enabled
-      const proxyLocked = doc.networkBusy
-      const customNeedsSave = Boolean(doc.customProxyUrl || doc.savedProxyMode !== 'custom')
-      const showNodeList = doc.proxyMode === 'clash_isolated'
-      const isIsolatedFallback = ps.effective.fallbackUsed
+      const isolated = doc.proxyMode === 'clash_isolated'
+      return h('fieldset', { disabled: doc.networkBusy, 'aria-label': '代理与节点优先级',
+        style: { display: 'grid', gap: '16px', minWidth: 0, margin: 0, padding: 0, border: 0 } },
+        h(ProxyControls, { doc }),
+        h(RepairPolicy, { doc, isolated }),
+        isolated && h(NodePriority, { doc }))
+    }
 
-      const presetStallOptions = [
-        { v: '20', label: '20 秒（快速）' },
-        { v: '30', label: '30 秒' },
-        { v: '45', label: '45 秒（推荐）' },
-        { v: '60', label: '60 秒' },
-        { v: '90', label: '90 秒' },
-        { v: '120', label: '120 秒' },
-        { v: '0', label: '仅空闲超时' },
-      ]
-      const curStallStr = String(doc.stallTimeoutSec)
-      const stallOptions = presetStallOptions.some((opt) => opt.v === curStallStr)
-        ? presetStallOptions
-        : [
-          ...presetStallOptions.slice(0, -1),
-          { v: curStallStr, label: `${doc.stallTimeoutSec} 秒（自定义）` },
-          presetStallOptions[presetStallOptions.length - 1],
-        ]
+    function NodePriority({ doc }) {
+      const { clash, proxySettings: ps, networkBusy: proxyLocked } = doc
+      const isIsolatedFallback = ps.effective.fallbackUsed
 
       const hasLatencyData = clash.nodes.some(n => !n.disabled && !n.failed && n.delay > 0)
       const showSearch = doc.nodeOrder.length > 10
@@ -828,178 +769,15 @@ window.__ModuleLoader__.load({
       const previewTip = doc.loadError ? '请先刷新节点确认当前顺序。'
         : searchQuery ? '清空搜索后可应用完整顺序。'
         : !changed ? '与当前顺序一致。' : '未修改自动切换顺序。'
-      let rankCounter = 0
-      const annotatedNodes = doc.viewOrder.map((name, origIdx) => {
-        const enabled = !doc.disabledSet.has(name)
-        if (enabled) rankCounter += 1
-        return { name, origIdx, enabled, rank: enabled ? rankCounter : null }
-      })
-      const visibleNodes = searchQuery
-        ? annotatedNodes.filter((item) => item.name.toLowerCase().includes(searchQuery))
-        : annotatedNodes
-
-      const dependentRowStyle = (clickable = true) => ({
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        gap: '12px', fontSize: '12px',
-        opacity: doc.doctorEnabled ? 1 : 0.48,
-        cursor: doc.doctorEnabled && clickable ? 'pointer' : 'default',
-        transition: 'opacity 150ms ease',
-      })
-
-      return h('fieldset', { disabled: proxyLocked, style: { display: 'grid', gap: '12px', minWidth: 0, margin: 0, padding: 0, border: 0 } },
-        /* Standalone proxy mode selector */
-        h('div', { 'data-section': 'standalone-proxy', style: { display: 'grid', gap: '8px' } },
-          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-            h('span', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.8 } }, '插件独立代理（免开系统代理）'),
-            ps && h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontSize: '11px' } },
-              sysEnabled != null && h('span', {
-                style: {
-                  padding: '2px 8px', borderRadius: '999px',
-                  background: sysEnabled ? 'rgba(128,128,128,0.16)' : 'rgba(63,185,80,0.16)',
-                  color: sysEnabled ? 'inherit' : COLOR_OK,
-                },
-              }, sysEnabled ? '系统代理：已开启' : '系统代理：已关闭'),
-              h('span', {
-                style: {
-                  padding: '2px 8px', borderRadius: '999px',
-                  background: ps.effective?.error ? 'rgba(248,81,73,0.16)' : (ps.effective?.fallbackUsed ? 'rgba(210,153,34,0.18)' : 'rgba(88,166,255,0.16)'),
-                  color: ps.effective?.error ? COLOR_ERR : (ps.effective?.fallbackUsed ? COLOR_WARN : 'inherit'),
-                },
-              }, `插件出口：${ps.effective?.label || ps.modeLabel}`))),
-
-          h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
-            modeOptions.map((opt) => {
-              const active = doc.proxyMode === opt.id
-              return h('button', {
-                key: opt.id,
-                type: 'button',
-                className: 'dsh-gpt-btn',
-                'data-proxy-mode': opt.id,
-                'aria-pressed': active ? 'true' : 'false',
-                disabled: proxyLocked,
-                onClick: () => { void doc.handleProxyModeChange(opt.id) },
-                style: {
-                  fontSize: '12px', padding: '5px 11px', borderRadius: '7px',
-                  border: active ? '1px solid rgba(63,185,80,0.65)' : '1px solid rgba(128,128,128,0.28)',
-                  background: active ? 'rgba(63,185,80,0.16)' : 'rgba(128,128,128,0.06)',
-                  color: 'inherit', fontWeight: active ? 600 : 400,
-                  cursor: proxyLocked ? 'default' : 'pointer',
-                  opacity: proxyLocked ? 0.58 : 1,
-                },
-              }, opt.label)
-            })),
-
-          h('div', { style: { fontSize: '11px', opacity: 0.64, lineHeight: 1.45 } }, currentOption.desc),
-
-          doc.proxyMode === 'custom' && h('div', { style: { display: 'grid', gap: '6px' } },
-            h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
-              h('input', {
-                type: 'password', autoComplete: 'off',
-                'data-input': 'custom-proxy-url',
-                value: doc.customProxyUrl,
-                placeholder: doc.maskedUrl ? '留空沿用 ' + doc.maskedUrl : '例如 http://127.0.0.1:7890',
-                disabled: proxyLocked,
-                onChange: (e) => doc.handleCustomProxyUrlChange(e.target.value),
-                onKeyDown: (e) => {
-                  if (e.key === 'Enter' && !proxyLocked) {
-                    e.preventDefault?.()
-                    void doc.handleSaveCustomProxy()
-                  }
-                },
-                style: {
-                  flex: '1 1 220px', minWidth: '160px', fontSize: '12px', padding: '5px 9px',
-                  borderRadius: '6px', border: '1px solid rgba(128,128,128,0.32)',
-                  background: 'rgba(128,128,128,0.06)', color: 'inherit',
-                },
-              }),
-              customNeedsSave && h('span', {
-                'data-badge': 'custom-proxy-dirty',
-                style: {
-                  fontSize: '10px', padding: '2px 7px', borderRadius: '999px',
-                  background: 'rgba(210,153,34,0.18)', color: COLOR_WARN, fontWeight: 600, whiteSpace: 'nowrap',
-                },
-              }, '待保存'),
-              h('button', {
-                type: 'button',
-                className: 'dsh-gpt-btn',
-                disabled: proxyLocked,
-                onClick: () => { void doc.handleTestCustomProxy() },
-                style: miniBtnStyle(proxyLocked),
-              }, doc.proxyTestBusy ? '测试中…' : '测试连通'),
-              h('button', {
-                type: 'button',
-                className: 'dsh-gpt-btn',
-                disabled: proxyLocked,
-                onClick: () => { void doc.handleSaveCustomProxy() },
-                style: miniBtnStyle(proxyLocked),
-              }, doc.proxyBusy ? '生效中…' : '保存并生效'))),
-
-          ps?.effective?.warning && h(NoticeBox, {
-            notice: { kind: 'warn', text: `提示：${ps.effective.warning}` },
-          }),
-
-          h(NoticeBox, { notice: doc.proxyNotice })),
-
-        h('div', { style: { height: '1px', background: 'rgba(128,128,128,0.14)' } }),
-
-        /* Policy toggles */
-        h('div', { style: { display: 'grid', gap: '8px' } },
-          h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
-            h('span', { style: { fontSize: '12px', fontWeight: 600, opacity: 0.75 } }, '自动修复策略'),
-            h(SaveStatusBadge, doc.policyStatus)),
-          h('label', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', cursor: 'pointer', fontSize: '12px' } },
-            h('div', { style: { minWidth: 0 } },
-              h('div', { style: { fontWeight: 500 } }, '消息无响应或报错时自动诊断修复'),
-              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '尚未输出或交付工具时尝试恢复连接。消息重试由 DSH 决定。')),
-            h('input', {
-              type: 'checkbox',
-              checked: doc.doctorEnabled,
-              onChange: (e) => doc.handleToggleDoctor(e.target.checked),
-              style: { width: '15px', height: '15px', cursor: 'pointer', flexShrink: 0 },
-            })),
-          h('label', { style: { ...dependentRowStyle(false), opacity: 1 } },
-            h('div', { style: { minWidth: 0 } },
-              h('div', { style: { fontWeight: 500 } }, '首响应超时'),
-              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '等待模型首次输出的时间。关闭自动修复后仍然生效。')),
-            h('select', {
-              className: 'dsh-gpt-select', 'aria-label': '首响应超时',
-              value: curStallStr,
-              disabled: proxyLocked,
-              onChange: (e) => doc.handleStallTimeoutChange(e.target.value),
-              style: {
-                fontSize: '11px', padding: '4px 8px', borderRadius: '6px',
-                cursor: proxyLocked ? 'default' : 'pointer', flexShrink: 0,
-              },
-            }, stallOptions.map((opt) => h('option', { key: opt.v, value: opt.v }, opt.label)))),
-          h('label', { style: dependentRowStyle(true) },
-            h('div', { style: { minWidth: 0 } },
-              h('div', { style: { fontWeight: 500 } }, '节点异常时按下方优先级自动切换独享节点'),
-              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '首次验证账号超时、对话连接失败或手动修复时，可按优先级试用其他独享节点，保留原首选节点。')),
-            h('input', {
-              type: 'checkbox',
-              checked: doc.clashEnabled,
-              disabled: !doc.doctorEnabled,
-              onChange: (e) => doc.handleToggleClash(e.target.checked),
-              style: { width: '15px', height: '15px', cursor: doc.doctorEnabled ? 'pointer' : 'default', flexShrink: 0 },
-            })),
-          showNodeList && h('label', { style: { ...dependentRowStyle(), opacity: 1, cursor: 'pointer' } },
-            h('div', null,
-              h('div', { style: { fontWeight: 500 } }, '独享节点不可用时允许借用共享 Clash'),
-              h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '2px' } },
-                '关闭后启用严格独享，无法确认节点可用时停止转发。')),
-            h('input', {
-              type: 'checkbox', checked: doc.allowFallback,
-              onChange: e => doc.handleFallback(e.target.checked),
-              style: { width: '15px', height: '15px', cursor: 'pointer', flexShrink: 0 },
-            }))),
-
-        showNodeList && h('div', { style: { height: '1px', background: 'rgba(128,128,128,0.14)' } }),
-
-        /* Clash priority list (isolated sidecar or main Clash) */
-        showNodeList && h('div', null,
+      const entries = React.useMemo(() => {
+        let rank = 0
+        return doc.viewOrder.map((name, origIdx) => {
+          const enabled = !doc.disabledSet.has(name)
+          return { name, origIdx, enabled, rank: enabled ? ++rank : null }
+        })
+      }, [doc.viewOrder, doc.disabledSet])
+      const visibleNodes = searchQuery ? entries.filter(row => row.name.toLowerCase().includes(searchQuery)) : entries
+      return h('div', { className: 'yg-priority' },
           h('div', {
             style: {
               display: 'flex', justifyContent: 'space-between', alignItems: 'center',
@@ -1010,13 +788,12 @@ window.__ModuleLoader__.load({
               h(StatusDot, { color: !clash.available ? COLOR_ERR : (isIsolatedFallback ? COLOR_WARN : COLOR_OK), size: 7 }),
               h('span', { style: { fontSize: '12px', fontWeight: 600, overflowWrap: 'anywhere' } },
                 clash.available
-                  ? (clash.isolated
-                    ? `插件独享节点优先级（独立内核 ${clash.version || ''} · :${clash.mixedPort || '?'} · 不影响主 Clash）`
-                    : `Clash 节点优先级（mihomo ${clash.version || ''} · :${clash.mixedPort || '?'}）`)
-                  : (doc.proxyMode === 'clash_isolated' ? '插件独享内核未就绪' : 'Clash 控制器未连接')),
+                  ? '独享节点优先级' + (clash.version ? ' · ' + clash.version : '') + (clash.mixedPort ? ' · 端口 ' + clash.mixedPort : '')
+                  : '插件独享内核未就绪'),
+
               isIsolatedFallback && h('span', {
                 'data-badge': 'isolated-fallback',
-                title: clash.isolatedError || ps?.effective?.warning || undefined,
+                title: ps.effective.warning || undefined,
                 style: {
                   fontSize: '10px', padding: '2px 7px', borderRadius: '999px',
                   background: 'rgba(210,153,34,0.18)', border: '1px solid rgba(210,153,34,0.45)',
@@ -1025,19 +802,19 @@ window.__ModuleLoader__.load({
               }, '当前借用共享 Clash')),
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
               h(SaveStatusBadge, doc.priorityStatus),
-              doc.proxyMode === 'clash_isolated' && h('button', {
+              h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
                 disabled: doc.syncBusy,
                 onClick: () => { void doc.handleSyncIsolatedNodes() },
-                style: miniBtnStyle(doc.syncBusy),
+                style: miniButton,
               }, doc.syncBusy ? '同步中…' : '同步 Clash 节点'),
               clash.available && h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
                 disabled: doc.testingNodes || doc.reloadingNodes,
                 onClick: doc.handleTestAllNodes,
-                style: miniBtnStyle(doc.testingNodes || doc.reloadingNodes),
+                style: miniButton,
               }, doc.testingNodes ? '测速中…' : 'ChatGPT 测速'),
               clash.available && h('button', {
                 type: 'button',
@@ -1046,7 +823,7 @@ window.__ModuleLoader__.load({
                 'aria-pressed': preview === 'delay', disabled: !hasLatencyData || proxyLocked,
                 title: hasLatencyData ? '预览延迟从低到高的顺序，不会自动保存' : '请先点击「ChatGPT 测速」获取延迟',
                 onClick: () => doc.previewOrder('delay'),
-                style: miniBtnStyle(!hasLatencyData || proxyLocked),
+                style: miniButton,
               }, '按延迟查看'),
               clash.available && h('button', {
                 type: 'button',
@@ -1054,14 +831,14 @@ window.__ModuleLoader__.load({
                 'aria-pressed': preview === 'default', disabled: proxyLocked,
                 title: '预览订阅中的默认顺序，不会自动保存',
                 onClick: () => doc.previewOrder('default'),
-                style: miniBtnStyle(proxyLocked),
+                style: miniButton,
               }, '默认顺序'),
               h('button', {
                 type: 'button',
                 className: 'dsh-gpt-btn',
                 disabled: doc.reloadingNodes,
                 onClick: () => { void doc.handleReloadNodes() },
-                style: miniBtnStyle(doc.reloadingNodes),
+                style: miniButton,
               }, doc.reloadingNodes ? '刷新中…' : '刷新节点'))),
 
           clash.available && showSearch && h('div', {
@@ -1069,7 +846,7 @@ window.__ModuleLoader__.load({
           },
             h('input', {
               type: 'text',
-              'data-input': 'node-search',
+              'data-input': 'node-search', 'aria-label': '搜索节点名称',
               value: doc.nodeSearch,
               placeholder: `搜索节点名称（共 ${doc.nodeOrder.length} 个）…`,
               onChange: (e) => doc.setNodeSearch(e.target.value),
@@ -1084,7 +861,7 @@ window.__ModuleLoader__.load({
               type: 'button',
               className: 'dsh-gpt-btn',
               onClick: () => doc.setNodeSearch(''),
-              style: miniBtnStyle(false),
+              style: miniButton,
             }, '清空')),
 
           clash.available && preview && h(NoticeBox, {
@@ -1092,21 +869,21 @@ window.__ModuleLoader__.load({
             style: { marginBottom: '8px' },
             action: h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
               h('button', { type: 'button', className: 'dsh-gpt-btn', disabled: proxyLocked,
-                onClick: () => doc.previewOrder(''), style: miniBtnStyle(proxyLocked) }, '取消预览'),
+                onClick: () => doc.previewOrder(''), style: miniButton }, '取消预览'),
               h('button', { type: 'button', className: 'dsh-gpt-btn', disabled: applyDisabled,
-                onClick: doc.applyOrder, style: miniBtnStyle(applyDisabled) }, '应用为切换顺序')),
+                onClick: doc.applyOrder, style: miniButton }, '应用为切换顺序')),
           }),
 
           !clash.available
             ? h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
-              clash.error || '未读到独享节点，请先诊断连接或同步本机 Clash 节点。')
+              '未读到独享节点，请先诊断连接或同步本机 Clash 节点。')
             : h('div', null,
               h(NodeTable, { key: preview + ':' + searchQuery, doc, visibleNodes, showSearch, searchQuery }),
               !preview && h('div', { style: { fontSize: '11px', opacity: 0.62, marginTop: '6px' } },
                 searchQuery
-                  ? '清空搜索后可拖动排序。↑/↓/顶 按完整列表调整并自动保存。'
-                  : '拖动或点 ↑/↓/顶 调整顺序，取消勾选可跳过节点。这些修改会自动保存。')),
-          doc.clashNotice && h(NoticeBox, { notice: doc.clashNotice, style: { marginTop: '8px' } })))
+                  ? '按完整列表调整并自动保存。清空搜索后可拖动排序。'
+                  : '拖动或使用箭头排序，取消勾选可跳过节点。修改自动保存。')),
+          doc.clashNotice && h(NoticeBox, { notice: doc.clashNotice, style: { marginTop: '8px' } }))
     }
 
     const formatTokens = n => n.toLocaleString('en-US') + ' token'
@@ -1162,13 +939,18 @@ window.__ModuleLoader__.load({
       const available = !advertised ? '等待模型信息' : [prefix, formatTokens(advertised)].filter(Boolean).join(' ')
       const summary = !saved ? doc.loadError ? '读取失败' : '读取设置'
         : (dirty ? '未保存 · 当前' : '') + label + target + ' · ' + available
+      const overLimit = value && maximum && value > maximum
+      let limitApplied = false
       let tip = ''
       if (invalid) tip = '请输入 1 至 ' + limit.toLocaleString('en-US') + ' 之间的整数，可使用 K 或 M。'
       else if ((value || advertised) && !fits(Math.min(value ?? advertised, maximum ?? limit))) {
         tip = '当前窗口不足以满足 DSH 自动压缩策略（预留 ' + formatTokens(compaction.headroom) + '）。请增大窗口或调整 DSH 压缩设置。'
       }
       else if (choice === 'ceiling') tip = '旧配置只限制 DSH 上限。选择预设或自定义并保存后，Codex 会同步调整。'
-      else if (value && maximum && value > maximum) tip = model + ' 最多可用 ' + formatTokens(maximum) + '，将按模型上限生效。'
+      else if (overLimit) {
+        limitApplied = unchanged
+        tip = (model || '当前模型') + ' 最多可用 ' + formatTokens(maximum) + (unchanged ? '，已按上限生效。' : '，保存后按上限生效。')
+      }
       else if (value && value < 32000) tip = '窗口较小，系统提示词和工具定义可能占满上下文。'
       else if (mode === 'manual' && unchanged && measured && measured < contextWindow) {
         tip = 'Codex 回报的可用窗口小于设定值，已按实际窗口调整。'
@@ -1176,7 +958,7 @@ window.__ModuleLoader__.load({
       return h(CollapsibleSection, { id: 'context', title: '上下文窗口', summary, summaryColor: dirty ? COLOR_WARN : undefined },
         () => !saved ? h(NoticeBox, { notice: doc.loadError || (doc.info ? '请热重载 ChatGPT 插件以启用上下文设置。' : '正在读取上下文设置…') })
           : h('div', { style: { display: 'grid', gap: '9px', fontSize: '12px' } },
-            h('div', { style: { display: 'flex', gap: '7px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('div', { className: 'yg-context-controls' },
               h('select', {
                 'aria-label': '上下文窗口', className: 'dsh-gpt-select', value: choice, disabled: locked,
                 style: { ...controlStyle, flex: '1 1 140px' },
@@ -1201,23 +983,26 @@ window.__ModuleLoader__.load({
               }),
               h('button', {
                 type: 'button', className: 'dsh-gpt-btn', 'aria-label': '保存上下文窗口',
-                disabled, style: btnStyle(disabled), onClick: () => save(value),
+                disabled, onClick: () => save(value),
               }, doc.contextSaving ? '保存中…' : '保存并应用'),
               dirty ? h('button', {
-                type: 'button', className: 'dsh-gpt-btn', disabled: locked, style: btnStyle(locked),
+                type: 'button', className: 'dsh-gpt-btn', disabled: locked,
                 onClick: () => { setDraft(null); doc.clearContextNotice() },
               }, '撤销修改') : mode !== 'auto' && h('button', {
                 type: 'button', className: 'dsh-gpt-btn', disabled: locked,
-                style: btnStyle(locked), onClick: () => save(null),
+                onClick: () => save(null),
               }, '恢复自动')),
             h('div', { style: { lineHeight: 1.55, opacity: 0.72, overflowWrap: 'anywhere' } },
-              model && h('div', null, model, maximum ? ' · 可用上限 ' + formatTokens(maximum) : '',
-                measured ? ' · Codex 回报 ' + formatTokens(measured) : ''),
-              h('div', null, '对本插件的所有模型生效。下次发送时更新上下文条，压缩由 DSH 管理。'),
+              model && (!overLimit || measured && measured !== maximum) && h('div', null, model,
+                maximum && maximum !== advertised && !overLimit ? ' · 可用上限 ' + formatTokens(maximum) : '',
+                measured && measured !== advertised && measured !== maximum ? ' · Codex 回报 ' + formatTokens(measured) : ''),
+              h('div', null, '适用于所有 ChatGPT 模型。下次发送时更新，压缩由 DSH 管理。'),
               !advertised && h('div', null, '当前模型尚未出现在列表中，请刷新模型。'),
               source === 'estimate' && h('div', null, '尚未读取模型窗口，收到 Codex 回报后会校准。'),
               choice === 'custom' && !invalid && h('div', null, '目标窗口 ' + formatTokens(value))),
-            tip && h(NoticeBox, { notice: { kind: invalid ? 'error' : 'warn', text: tip } }),
+            tip && (limitApplied
+              ? h('div', { className: 'yg-caption' }, tip)
+              : h(NoticeBox, { notice: { kind: invalid ? 'error' : 'warn', text: tip } })),
             doc.contextNotice && h(NoticeBox, { notice: doc.contextNotice })))
     }
 
@@ -1235,6 +1020,8 @@ window.__ModuleLoader__.load({
       const [orderView, setOrderView] = React.useState('')
       const [dragName, setDragName] = React.useState(null)
       const [dragOverIndex, setDragOverIndex] = React.useState(null)
+      const mounted = React.useRef(false)
+      const readController = React.useRef(null)
       const lock = React.useRef(false)
       const reread = React.useRef(null)
       const busy = !!pending || refreshing
@@ -1246,6 +1033,11 @@ window.__ModuleLoader__.load({
         return () => window.clearTimeout(timer)
       }, [refreshing, check])
 
+      function readNetwork() {
+        readController.current = new window.AbortController()
+        return post('network', { action: 'read' }, readController.current)
+      }
+
       async function act(action, params = {}) {
         if (lock.current) return
         lock.current = true
@@ -1254,7 +1046,8 @@ window.__ModuleLoader__.load({
         const diagnostic = action === 'diagnose' || action === 'repair'
         const change = ['save', 'select', 'sync'].includes(action)
         try {
-          const next = await post('network', { action, ...params })
+          const next = action === 'read' ? await readNetwork() : await post('network', { action, ...params })
+          if (!mounted.current && !change && !diagnostic) return
           setInfo(next)
           setLoadError('')
           if (action !== 'read' && (next.notice || action === 'priority' || action === 'policy')) {
@@ -1282,13 +1075,15 @@ window.__ModuleLoader__.load({
             setCustomProxyUrl('')
             setNodeSearch('')
             setOrderView('')
-            void refresh(true, true)
+            if (listeners.size) void refresh(true, true)
+            else publish({ data: null, at: 0 })
             if (action === 'select') {
               setResult({ action, node: params.node, check: snapshot.check, kind: 'ok', text: '已切换到 ' + params.node })
             }
           }
           return next
         } catch (err) {
+          if (!mounted.current) return
           const text = err.message || '操作失败，请重试。'
           if (action === 'read') setLoadError(text)
           else {
@@ -1296,21 +1091,29 @@ window.__ModuleLoader__.load({
             // Re-read the confirmed state, never retry a write.
             if (change || action === 'priority' || action === 'context') {
               try {
-                setInfo(await post('network', { action: 'read' }))
+                setInfo(await readNetwork())
                 setLoadError('')
               } catch (readError) { setLoadError(readError.message) }
             }
           }
         } finally {
+          readController.current = null
           lock.current = false
-          setPending(null)
+          if (mounted.current) setPending(null)
         }
       }
 
       React.useEffect(() => {
+        mounted.current = true
         void act('read')
         // The composer badge may have been subscribed long before this panel.
         if (Date.now() - snapshot.at > 60_000) void refresh()
+        return () => {
+          mounted.current = false
+          Promise.resolve().then(() => {
+            if (!mounted.current) readController.current?.abort()
+          })
+        }
       }, [])
       // Status can start the core or change the active node after the initial read.
       React.useEffect(() => {
@@ -1420,11 +1223,12 @@ window.__ModuleLoader__.load({
         clash: {
           available: nodes.length > 0, nodes,
           activeNode: !loadError && activeNode,
-          isolated: true, version: route.core?.version, mixedPort: route.core?.port,
+          version: route.core?.version, mixedPort: route.core?.port,
         },
         nodeOrder, disabledSet, byName, nodeSearch, setNodeSearch,
         dragName, setDragName, dragOverIndex, setDragOverIndex,
         syncBusy: action === 'sync', testingNodes: action === 'measureAll', reloadingNodes: action === 'read',
+        testingNode: action === 'measure' ? pending.node : '',
         switchingNode: action === 'select' ? pending.node : '',
         clashNotice: switchNotice || notice('sync', 'measureAll', 'measure'),
         handleSyncIsolatedNodes: () => act('sync'),
@@ -1472,69 +1276,38 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(listener => store?.subscribe(listener) ?? (() => {}), read, read)
     }
 
+    const effortLabels = { xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' }
+    function ModelRow({ model, active }) {
+      return h('div', { className: 'yg-model' },
+        h('div', null,
+          h('strong', null, model.name),
+          active && h('span', { 'data-current-model': model.id }, '当前'),
+          model.id !== model.name && h('div', { className: 'yg-model-id' }, model.id)),
+        h('div', { className: 'yg-effort' }, model.efforts?.length ? model.efforts.map(effort => {
+          const isDefault = effort === model.defaultEffort
+          const label = Object.hasOwn(effortLabels, effort) ? effortLabels[effort] : effort
+          return h('span', { key: effort, 'data-default': isDefault || undefined,
+            title: isDefault ? '上游默认思考强度（' + effort + '）' : label !== effort ? effort : undefined },
+          isDefault ? label + ' · 默认' : label)
+        }) : '无档位'))
+    }
+
     function ModelsSection({ doc, data, busy, error, useSessions, directories }) {
       const selectedModel = useSelectedModel(useSessions, directories)
-      const displayModels = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
-      const activeModel = selectedModel && displayModels.find(model => model.id === selectedModel)
-      const modelsSummary = !data ? busy ? '正在读取 · Codex' : '未能读取模型'
-        : displayModels.length + ' 个模型 · ' + (activeModel ? '当前 ' + activeModel.name : '动态拉取 · Codex')
-      const modelsNotice = error ? { kind: 'error', text: error } : null
+      const models = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
+      const selected = selectedModel && models.find(m => m.id === selectedModel)
+      const summary = !data ? busy ? '正在读取 · Codex' : '未能读取模型'
+        : models.length + ' 个模型 · ' + (selected ? '当前 ' + selected.name : '动态拉取 · Codex')
       return h(CollapsibleSection, {
-        id: 'models',
-        title: '模型列表',
-        summary: modelsSummary,
-        summaryColor: modelsNotice?.kind === 'error' ? COLOR_ERR : undefined,
-
-        action: h('button', {
-          type: 'button',
-          className: 'dsh-gpt-btn',
-          onClick: () => refresh(true),
-          disabled: doc.busy,
-          style: miniBtnStyle(doc.busy),
-        }, busy ? '拉取中…' : '刷新模型'),
-      },
-        () => h('div', { style: { display: 'grid', gap: '8px' } },
-          modelsNotice && h(NoticeBox, { notice: modelsNotice }),
-          displayModels.length > 0
-            ? h('div', { style: { display: 'grid', gap: '7px' } },
-              h('div', { style: { fontSize: '11px', opacity: 0.7 } }, '请在对话的模型菜单中切换模型和思考强度。'),
-              displayModels.map((model) => h('div', {
-                key: `${model.provider ?? ''}-${model.id}`,
-                style: {
-                  display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                  gap: '10px', flexWrap: 'wrap', padding: '8px 10px',
-                  borderRadius: '8px', border: '1px solid rgba(128,128,128,0.16)',
-                  background: 'rgba(128,128,128,0.04)',
-                },
-              },
-                h('div', { style: { minWidth: 0 } },
-                  h('div', { style: { fontSize: '12px', fontWeight: 500, overflowWrap: 'anywhere' } }, model.name,
-                    model === activeModel && h('span', { 'data-current-model': model.id, style: {
-                      marginLeft: '6px', fontSize: '10px', padding: '1px 6px', borderRadius: '999px',
-                      background: 'rgba(63,185,80,0.2)', color: COLOR_OK, fontWeight: 600, whiteSpace: 'nowrap',
-                    } }, '当前')),
-                  h('div', { style: { fontSize: '11px', opacity: 0.55, marginTop: '1px', overflowWrap: 'anywhere' } }, model.id)),
-                h('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
-                  (model.efforts ?? []).length > 0
-                    ? model.efforts.map((effort) => {
-                      const isDefault = effort === model.defaultEffort
-                      const effortText = ({ xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' })[effort] || effort
-                      return h('span', {
-                        key: effort,
-                        title: isDefault ? `上游默认思考强度（${effort}）` : (effortText !== effort ? effort : undefined),
-                        style: {
-                          fontSize: '11px', padding: '1px 7px', borderRadius: '999px',
-                          background: isDefault ? 'rgba(88,166,255,0.18)' : 'rgba(128,128,128,0.16)',
-                          border: isDefault ? '1px solid rgba(88,166,255,0.45)' : '1px solid transparent',
-                          opacity: isDefault ? 0.95 : 0.8,
-                        },
-                      }, isDefault ? effortText + ' · 默认' : effortText)
-                    })
-                    : h('span', { style: { fontSize: '11px', opacity: 0.4 } }, '无档位')))))
-            : h('div', { style: { fontSize: '12px', opacity: 0.65, overflowWrap: 'anywhere' } },
-              busy
-                ? '正在从上游动态发现模型列表…'
-                : '暂无可用模型（可点击右上角「刷新模型」重新拉取）。')))
+        id: 'models', title: '模型列表', summary, summaryColor: error ? COLOR_ERR : undefined,
+        action: h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true),
+          disabled: doc.busy, style: miniButton }, busy ? '拉取中…' : '刷新模型'),
+      }, () => h('div', { className: 'yg-models' },
+        error && h(NoticeBox, { notice: { kind: 'error', text: error } }),
+        models.length
+          ? h('div', null, h('div', { className: 'yg-caption' }, '请在对话的模型菜单中切换模型和思考强度。'),
+            models.map(model => h(ModelRow, { model, key: model.id, active: model === selected })))
+          : !error && h('div', { className: 'yg-caption' }, busy ? '正在读取模型…' : '暂无可用模型，请刷新模型。')))
     }
 
     function Panel({ useSessions, directories }) {
@@ -1559,73 +1332,35 @@ window.__ModuleLoader__.load({
       const windows = data?.windows || []
       const loadingQuota = !data && !error
       const hasGoodQuota = windows.length > 0
-      const header = h('div', {
-        style: {
-          display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-          gap: '16px', flexWrap: 'wrap',
-        },
-      },
-        h('div', { style: { minWidth: 0, flex: '1 1 220px' } },
-          h('div', { style: { fontSize: '15px', fontWeight: 600 } }, 'ChatGPT (Yulia)'),
-          h('div', {
-            style: {
-              fontSize: '12px',
-              opacity: error ? 1 : 0.65,
-              color: error ? COLOR_ERR : 'inherit',
-              marginTop: '2px',
-              overflowWrap: 'anywhere',
-            },
-          }, subtitle)),
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 } },
-          h('span', { style: { fontSize: '11px', opacity: 0.55 } }, headerTimeText),
-          h('button', {
-            type: 'button',
-            className: 'dsh-gpt-btn',
-            onClick: manualRefresh,
-            disabled: manualRefreshing,
-            style: btnStyle(manualRefreshing),
-          }, busy ? '刷新中…' : '刷新')))
-
-      return h('div', { style: { maxWidth: '720px' } },
-        header,
-
-        /* 1. Diagnosis stays on top (compact summary + collapsible 4-layer details) */
-        h(TopDiagnosisSection, {
-          doc,
-          doctorLoadError,
-          onReloadDoctor: loadDoctor,
-        }),
-
-        /* 2. Quota moved right below Diagnosis */
-        h('div', { 'data-section': 'quota' },
-          h(SectionTitle, { marginTop: '16px' }, '订阅额度'),
-          plan && h('div', {
-            'data-plan': data.planType, title: 'Codex · ' + data.planType,
-            style: { fontSize: '12px', fontWeight: 600, opacity: 0.85, marginBottom: '6px' },
-          }, 'ChatGPT ' + plan),
+      return h('div', { className: 'dsh-gpt-panel' },
+        h('header', { className: 'yg-header' },
+          h('div', null,
+            h('h2', null, 'ChatGPT', h('span', { className: 'yg-byline' }, 'Yulia')),
+            h('span', { className: 'yg-login', role: 'status', style: error ? { color: COLOR_ERR } : undefined }, subtitle)),
+          h('div', { className: 'yg-actions' },
+            h('span', { className: 'yg-updated' }, headerTimeText),
+            h('button', {
+              type: 'button', className: 'dsh-gpt-btn', onClick: manualRefresh, disabled: manualRefreshing,
+            }, h(RefreshIcon, { spinning: busy }), busy ? '刷新中…' : '刷新'))),
+        h(TopDiagnosisSection, { doc, doctorLoadError, onReloadDoctor: loadDoctor }),
+        h('div', { 'data-section': 'quota', 'aria-busy': busy },
+          h(SectionTitle, {
+            action: plan && h('span', { 'data-plan': data.planType, title: 'Codex · ' + data.planType }, 'ChatGPT ' + plan),
+          }, '剩余额度'),
           loadingQuota
-            ? h('div', { style: { ...card, height: '96px', opacity: 0.5, fontSize: '12px', display: 'flex', alignItems: 'center' } }, '正在读取订阅额度…')
+            ? h('div', { className: 'yg-quota-note', role: 'status' }, '正在读取订阅额度…')
             : !hasGoodQuota
-              ? h('div', { 'data-quota-error': 'true', style: { ...card, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' } },
-                h('span', { style: { fontSize: '12px', opacity: 0.85, minWidth: 0, flex: '1 1 200px', overflowWrap: 'anywhere' } },
-                  error ? state.loginRejected ? '重新登录后刷新额度。' : '连接恢复后可查看额度。'
-                    : '暂时读不到订阅额度，仍可尝试发送消息。'),
-                !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true), disabled: manualRefreshing, style: miniBtnStyle(manualRefreshing) }, manualRefreshing ? '刷新中…' : '重试读取'))
-              : h('div', { 'data-quota-windows': windows.length, style: { display: 'grid', gap: '10px',
-                gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))' } },
-                windows.map((w, i) => h(WindowCard, {
-                  key: i,
-                  title: formatWindowLabel({ window: w.minutes === 300 ? '5h' : w.minutes === 10080 ? 'weekly' : '',
-                    label: w.minutes ? period(w.minutes) + '额度' : '' }),
-                  bucket: {
-                    remaining: w.remaining / 100,
-                  resetTime: resetDate(w),
-                  },
-                })))),
-
-        /* 3. Secondary / verbose sections collapsed by default */
-        h('div', { 'data-section': 'collapsibles', style: { display: 'grid', gap: '8px', marginTop: '16px' } },
+              ? h('div', { 'data-quota-error': 'true', className: 'yg-quota-note' },
+                h('span', null, error ? state.loginRejected ? '重新登录后刷新额度。' : '连接恢复后可查看额度。'
+                  : '暂时读不到订阅额度，仍可尝试发送消息。'),
+                !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true),
+                  disabled: manualRefreshing }, manualRefreshing ? '刷新中…' : '重试读取'))
+              : h('div', { 'data-quota-windows': windows.length, style: {
+                gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))',
+              } }, windows.map((w, i) => h(WindowCard, { key: i, window: w })))),
+        h('div', { 'data-section': 'collapsibles' },
           h(ContextSection, { doc, useSessions, directories }),
+
           /* Repair & diagnostic log — hidden by default */
           h(CollapsibleSection, {
             id: 'logs',
@@ -1703,46 +1438,207 @@ window.__ModuleLoader__.load({
 
     /* ---------------- composer badge & shared styles ---------------- */
     const BADGE_STYLE_ID = 'dsh-gpt-quota-badge-style'
-    const BADGE_STYLE_CSS = [
-      '@keyframes dsh-gpt-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }',
-      '.dsh-gpt-badge {',
-      '  display: inline-flex; align-items: center; gap: 5px;',
-      '  font-size: 12px; line-height: 1.4; padding: 2px 6px;',
-      '  border-radius: 6px; border: none; background: transparent; color: inherit;',
-      '  opacity: 0.72; white-space: nowrap; font-variant-numeric: tabular-nums;',
-      '  cursor: pointer; transition: opacity 150ms ease, background-color 150ms ease;',
-      '}',
-      '.dsh-gpt-badge:hover:not(:disabled) { opacity: 0.98; background: rgba(128,128,128,0.14); }',
-      '.dsh-gpt-badge:active:not(:disabled) { background: rgba(128,128,128,0.22); }',
-      '.dsh-gpt-badge:focus-visible { outline: 1px solid rgba(128,128,128,0.55); outline-offset: 1px; }',
-      '.dsh-gpt-badge[data-busy="true"] { cursor: progress; opacity: 0.88; }',
-      '.dsh-gpt-spin { animation: dsh-gpt-spin 0.85s linear infinite; transform-origin: center; }',
-      '.dsh-gpt-icon-ok { stroke: var(--dsh-color-success, var(--dsh-success, #3fb950)); }',
-      '.dsh-gpt-icon-warn { stroke: var(--dsh-color-warning, var(--dsh-warning, #d29922)); }',
-      '.dsh-gpt-btn { transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease; }',
-      '.dsh-gpt-btn:hover:not(:disabled) { background: rgba(128,128,128,0.14) !important; }',
-      '.dsh-gpt-btn:active:not(:disabled) { background: rgba(128,128,128,0.22) !important; }',
-      '.dsh-gpt-btn:focus-visible { outline: 2px solid var(--dsh-color-info, rgba(88,166,255,0.7)); outline-offset: 1px; }',
-      '.dsh-gpt-collapse-btn:hover { background: rgba(128,128,128,0.08) !important; }',
-      '.dsh-gpt-collapse-btn:focus-visible { outline: 2px solid var(--dsh-color-info, rgba(88,166,255,0.7)); outline-offset: -1px; }',
-      '.dsh-gpt-select {',
-      '  background: var(--dsh-surface-subtle, var(--dsh-bg-secondary, rgba(128,128,128,0.12)));',
-      '  color: var(--dsh-text-primary, inherit);',
-      '  border: 1px solid var(--dsh-border-default, rgba(128,128,128,0.32));',
-      '}',
-      '.dsh-gpt-select option {',
-      '  background-color: var(--dsh-surface-elevated, var(--dsh-bg-primary, Canvas));',
-      '  color: var(--dsh-text-primary, CanvasText);',
-      '}',
-      '.dsh-gpt-node-row .dsh-gpt-node-type { white-space: nowrap; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }',
-      '[data-node-list][data-compact] .dsh-gpt-node-row { grid-template-columns: 14px 32px 16px minmax(0, 1fr) auto !important; gap: 4px !important; }',
-      '[data-node-list][data-compact] .dsh-gpt-node-actions { grid-column: 1 / -1; justify-content: flex-end; }',
-      '[data-node-list][data-compact] .dsh-gpt-node-type { display: none; }',
-      '@media (max-width: 440px) {',
-      '  .dsh-gpt-node-row { grid-template-columns: 14px 26px 16px minmax(0, 1fr) auto !important; }',
-      '  .dsh-gpt-node-actions { grid-column: 1 / -1; justify-content: flex-end; }',
-      '}',
-    ].join('\n')
+    const BADGE_STYLE_CSS = `
+@keyframes dsh-gpt-spin { to { transform: rotate(360deg) } }
+.dsh-gpt-badge {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px; line-height: 1.4; padding: 2px 6px;
+  border-radius: 6px; border: none; background: transparent; color: inherit;
+  opacity: .8; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.dsh-gpt-badge:hover:not(:disabled) { opacity: 1; background: #80808024 }
+.dsh-gpt-badge[data-busy="true"] { cursor: progress }
+.dsh-gpt-spin { animation: dsh-gpt-spin .85s linear infinite; transform-origin: center }
+.dsh-gpt-panel {
+  container-type: inline-size; width: 100%; max-width: 720px; min-width: 0;
+  font: 13px/1.5 system-ui,"Microsoft YaHei UI",sans-serif;
+  font-variant-numeric: tabular-nums; color: inherit; text-align: start;
+  --yg-dim: color-mix(in srgb, currentColor 71%, transparent);
+  --yg-line: color-mix(in srgb, currentColor 10%, transparent);
+  --yg-hover: color-mix(in srgb, currentColor 6%, transparent);
+  --yg-tint: color-mix(in srgb, currentColor 3%, transparent);
+  --yg-ok: var(--dsh-color-success, light-dark(#007458,#5edbb3));
+  --yg-warn: var(--dsh-color-warning, light-dark(#925200,#f8be66));
+  --yg-err: var(--dsh-color-danger, light-dark(#b83430,#ff958c));
+  --yg-info: var(--dsh-color-info, light-dark(#185ca4,#93c5ff));
+}
+.dsh-gpt-panel *, .dsh-gpt-panel *::before, .dsh-gpt-panel *::after { box-sizing: border-box }
+.dsh-gpt-panel :where(button, input, select) { font: inherit; color: inherit; margin: 0 }
+.dsh-gpt-panel button:not(:disabled), .dsh-gpt-panel select:not(:disabled) { cursor: pointer }
+.dsh-gpt-panel :is(button,input,select):focus-visible, .dsh-gpt-badge:focus-visible {
+  outline: 2px solid var(--yg-info, Highlight); outline-offset: 2px
+}
+.dsh-gpt-panel .dsh-gpt-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  font-size: 12px; line-height: 1.5; white-space: nowrap; padding: 5px 11px;
+  color: inherit; background: var(--yg-hover); border: 1px solid transparent; border-radius: 8px;
+}
+.dsh-gpt-panel .dsh-gpt-btn:hover:not(:disabled) { background-color: color-mix(in srgb, currentColor 11%, transparent) }
+.dsh-gpt-panel .dsh-gpt-btn:active:not(:disabled) { background-color: color-mix(in srgb, currentColor 17%, transparent) }
+.dsh-gpt-panel .dsh-gpt-btn:disabled { cursor: default; opacity: .44 }
+.dsh-gpt-panel .dsh-gpt-select {
+  background: var(--yg-tint); color: inherit; border: 1px solid var(--yg-line); min-height: 30px;
+}
+.dsh-gpt-panel .dsh-gpt-select option { background: var(--dsh-surface-elevated, Canvas); color: var(--dsh-text-primary, CanvasText) }
+.dsh-gpt-panel .yg-header, .dsh-gpt-panel .yg-section-title, .dsh-gpt-panel .yg-quota-note,
+.dsh-gpt-panel .yg-model { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap }
+.dsh-gpt-panel .yg-header > :first-child { flex: 1 1 140px; min-width: 0 }
+.dsh-gpt-panel h2, .dsh-gpt-panel h3 { color: inherit; line-height: 1.35; margin: 0; font-weight: 600 }
+.dsh-gpt-panel h2 { font-size: 21px; letter-spacing: -.035em }
+.dsh-gpt-panel .yg-byline { font-size: 14px; letter-spacing: -.015em; margin-left: 8px; color: var(--yg-dim); font-weight: 400 }
+.dsh-gpt-panel .yg-login { display: block; margin-top: 3px; color: var(--yg-dim); font-size: 12px; overflow-wrap: anywhere }
+.dsh-gpt-panel .yg-updated { font-size: 12px; color: var(--yg-dim) }
+.dsh-gpt-panel .yg-actions { display: flex; align-items: center; gap: 10px }
+.dsh-gpt-panel .yg-section-title { margin: 20px 0 9px }
+.dsh-gpt-panel h3 { font-size: 14px }
+.dsh-gpt-panel .yg-diagnosis, .dsh-gpt-panel .yg-window, .dsh-gpt-panel .yg-quota-note,
+.dsh-gpt-panel [data-section=collapsibles] { background: var(--yg-tint); border: 1px solid var(--yg-line); border-radius: 13px }
+.dsh-gpt-panel .yg-diagnosis { display: grid; gap: 10px; padding: 11px 14px }
+.dsh-gpt-panel .yg-health { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px }
+.dsh-gpt-panel .yg-health > :first-child { flex: 1 1 170px; display: flex; align-items: center; gap: 9px; min-width: 0; overflow-wrap: anywhere }
+.dsh-gpt-panel .yg-health > :last-child:not(:first-child) { display: flex; align-items: center; gap: 10px; margin-left: auto }
+.dsh-gpt-panel .yg-health button, .dsh-gpt-panel .yg-side-action button { background: transparent; color: var(--yg-info) }
+.dsh-gpt-panel .yg-layer { display: grid; grid-template-columns: 8px minmax(70px, 24%) 1fr; gap: 10px; align-items: baseline; font-size: 12px; overflow-wrap: anywhere }
+.dsh-gpt-panel [data-plan] { font-size: 12px; font-weight: 500; color: var(--yg-dim) }
+.dsh-gpt-panel .yg-quota-note { padding: 14px 16px; font-size: 12px }
+.dsh-gpt-panel [data-quota-windows] { display: grid; gap: 10px }
+.dsh-gpt-panel .yg-window {
+  padding: 15px 17px; display: grid; align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; font-size: 12px
+}
+.dsh-gpt-panel .yg-period { color: var(--yg-dim); font-size: 13px }
+.dsh-gpt-panel .yg-value { grid-area: 1 / 2 / 3; font-size: 31px; font-weight: 600; line-height: 1.1; letter-spacing: -.045em }
+.dsh-gpt-panel .yg-reset { grid-area: 2 / 1; color: var(--yg-dim); overflow-wrap: anywhere }
+.dsh-gpt-panel .yg-meter { height: 5px; background: var(--yg-line); border-radius: 9px; overflow: hidden }
+.dsh-gpt-panel .yg-meter > div { height: 100%; border-radius: inherit }
+.dsh-gpt-panel .yg-window .yg-meter { grid-column: 1 / -1; margin-top: 10px }
+.dsh-gpt-panel :not([data-quota-windows="1"])[data-quota-windows] .yg-value { grid-row: 1; font-size: 26px }
+.dsh-gpt-panel :not([data-quota-windows="1"])[data-quota-windows] .yg-reset { grid-column: 1 / -1 }
+.dsh-gpt-panel [data-section=collapsibles] { margin-top: 20px }
+.dsh-gpt-panel [data-collapsible] + [data-collapsible] { border-top: 1px solid var(--yg-line) }
+.dsh-gpt-panel .yg-disclosure { display: flex; align-items: center; border-radius: 10px; position: relative; padding-right: 33px }
+.dsh-gpt-panel .yg-disclosure:hover { background: var(--yg-tint) }
+.dsh-gpt-panel .dsh-gpt-collapse-btn {
+  flex: 1; min-width: 0; min-height: 49px; display: grid;
+  grid-template-columns: 18px auto minmax(0, 1fr); align-items: center; gap: 10px;
+  color: inherit; border: 0; background: transparent; text-align: left;
+  padding: 10px 4px 10px 15px; border-radius: 10px; font-size: 13px;
+}
+.dsh-gpt-panel .dsh-gpt-collapse-btn:focus-visible { outline-offset: -2px }
+.dsh-gpt-panel .dsh-gpt-collapse-btn > svg { opacity: .8 }
+.dsh-gpt-panel .dsh-gpt-collapse-btn > svg:last-child { opacity: .52 }
+.dsh-gpt-panel .dsh-gpt-collapse-btn[aria-expanded=true] > svg:last-child { transform: rotate(90deg) }
+.dsh-gpt-panel .yg-disclosure-label { font-weight: 500 }
+.dsh-gpt-panel .yg-disclosure-summary { min-width: 0; text-align: right; color: var(--yg-dim);
+  font-size: 12px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
+.dsh-gpt-panel .yg-detail { padding: 2px 15px 16px; overflow-wrap: anywhere; font-size: 12px }
+.dsh-gpt-panel .yg-pair { display: grid; grid-template-columns: min(27%, 82px) minmax(0,1fr); gap: 10px; padding: 5px 0; font-size: 12px }
+.dsh-gpt-panel .yg-pair > span:first-child, .dsh-gpt-panel .yg-caption,
+.dsh-gpt-panel .yg-model-id { color: var(--yg-dim) }
+.dsh-gpt-panel .yg-caption { margin-bottom: 7px }
+.dsh-gpt-panel .yg-model { padding: 10px 0; border-top: 1px solid var(--yg-line) }
+.dsh-gpt-panel .yg-model:last-child { padding-bottom: 0 }
+.dsh-gpt-panel .yg-model strong { font-size: 13px; font-weight: 600 }
+.dsh-gpt-panel [data-current-model] { margin-left: 8px; font-weight: 500; color: var(--yg-ok) }
+.dsh-gpt-panel .yg-effort { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px }
+.dsh-gpt-panel .yg-effort > span { padding: 2px 7px; background: var(--yg-hover); border-radius: 6px }
+.dsh-gpt-panel .yg-effort [data-default] { color: var(--yg-info); background: color-mix(in srgb, currentColor 11%, transparent) }
+.dsh-gpt-panel .dsh-gpt-node-row {
+  display: grid; grid-template-columns: 12px 32px 14px minmax(0, 1fr) auto auto;
+  align-items: center; gap: 7px; padding: 5px 7px; border-radius: 8px; border: 1px solid transparent;
+  min-width: 0; min-height: 41px; font-size: 12px; background: var(--yg-tint);
+}
+.dsh-gpt-panel .dsh-gpt-node-row[draggable=true] { cursor: grab }
+.dsh-gpt-panel .dsh-gpt-node-row:hover { background: var(--yg-hover) }
+.dsh-gpt-panel .dsh-gpt-node-row[data-skipped] { opacity: .64 }
+.dsh-gpt-panel .dsh-gpt-node-row[data-active] {
+  background: color-mix(in srgb, var(--yg-ok) 9%, transparent); border-color: color-mix(in srgb, var(--yg-ok) 33%, transparent)
+}
+.dsh-gpt-panel .dsh-gpt-node-row[data-drag-over] { border-color: var(--yg-ok) }
+.dsh-gpt-panel .dsh-gpt-node-row[data-dragging] { border: 1px dashed var(--yg-info); opacity: .7 }
+.dsh-gpt-panel .yg-grip {
+  width: 10px; height: 15px; background: radial-gradient(currentColor 1px, transparent 1.3px) 0 0 / 5px 5px;
+  opacity: .42; user-select: none
+}
+.dsh-gpt-panel [draggable=false] .yg-grip { visibility: hidden }
+.dsh-gpt-panel .yg-rank { color: var(--yg-dim); font-size: 11px; text-align: center }
+.dsh-gpt-panel .dsh-gpt-node-row input { accent-color: var(--yg-ok); margin: 0 }
+.dsh-gpt-panel .yg-node-name { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.dsh-gpt-panel .yg-node-name > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.dsh-gpt-panel .yg-current { color: var(--yg-ok); font-size: 11px; font-weight: 600; flex: none }
+.dsh-gpt-panel .dsh-gpt-node-type { white-space: nowrap; font-size: 11px; color: var(--yg-dim); max-width: 75px;
+  overflow: hidden; text-overflow: ellipsis; flex: none }
+.dsh-gpt-panel .yg-latency { font-size: 11px; background: transparent; border: 0; text-align: right; min-width: 44px; padding: 4px 0 }
+.dsh-gpt-panel .yg-latency:not(:disabled):hover { text-decoration: underline }
+.dsh-gpt-panel .dsh-gpt-node-actions { display: flex; align-items: center; gap: 3px }
+.dsh-gpt-panel .dsh-gpt-node-actions button { padding: 3px 7px; min-height: 26px; border-radius: 6px }
+.dsh-gpt-panel .dsh-gpt-node-actions button[data-move] { position: relative; padding: 0; width: 25px; color: inherit; background: transparent }
+.dsh-gpt-panel .dsh-gpt-node-actions [data-move]::before {
+  content: ""; width: 7px; height: 7px; border-top: 1.5px solid; border-left: 1.5px solid;
+  transform: translateY(2px) rotate(45deg);
+}
+.dsh-gpt-panel .dsh-gpt-node-actions [data-move=down]::before { transform: translateY(-2px) rotate(225deg) }
+.dsh-gpt-panel .dsh-gpt-node-actions [data-move=top]::after { content: ""; position: absolute; width: 10px; top: 6px; border-top: 1.5px solid }
+.dsh-gpt-panel [data-node-list][data-compact] .dsh-gpt-node-row { grid-template-columns: 12px 32px 14px minmax(0, 1fr) auto; gap: 4px; min-height: 71px }
+.dsh-gpt-panel [data-node-list][data-compact] .dsh-gpt-node-actions { grid-column: 1 / -1; justify-content: flex-end }
+.dsh-gpt-panel [data-node-list][data-compact] .dsh-gpt-node-type { display: none }
+
+@container (max-width: 445px) {
+  .dsh-gpt-panel .dsh-gpt-collapse-btn { grid-template-columns: 18px minmax(0, 1fr); gap: 2px 9px; padding-left: 12px }
+  .dsh-gpt-panel .yg-disclosure-summary { grid-area: 2 / 2; text-align: left; white-space: normal; overflow-wrap: anywhere }
+  .dsh-gpt-panel .yg-detail { padding: 2px 12px 14px }
+  .dsh-gpt-panel .yg-actions { flex-direction: column-reverse; align-items: end; gap: 3px }
+  .dsh-gpt-panel .yg-layer { grid-template-columns: 8px minmax(0,1fr); gap: 2px 8px }
+  .dsh-gpt-panel .yg-layer > :last-child { grid-column: 2 }
+  .dsh-gpt-panel .yg-diagnosis { padding: 10px 12px }
+  .dsh-gpt-panel .yg-window { padding: 12px }
+  .dsh-gpt-panel .yg-value { grid-row: 1; font-size: 26px }
+  .dsh-gpt-panel .yg-reset { grid-column: 1 / -1 }
+}
+.dsh-gpt-panel .dsh-gpt-collapse-btn > svg:last-child { position: absolute; top: calc(50% - 7px); right: 14px }
+.dsh-gpt-panel [data-section=standalone-proxy], .dsh-gpt-panel .yg-policy { display: grid; gap: 10px }
+.dsh-gpt-panel .yg-subtitle { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap }
+.dsh-gpt-panel .yg-modes { display: flex; flex-wrap: wrap; gap: 3px; background: var(--yg-hover); padding: 3px; border-radius: 10px }
+.dsh-gpt-panel [data-proxy-mode] {
+  color: var(--yg-dim); background: transparent; border: none; border-radius: 7px;
+  font-size: 12px; min-height: 30px; padding: 4px 7px; flex: 1 0 auto;
+}
+.dsh-gpt-panel [data-proxy-mode]:hover { color: inherit; background: var(--yg-hover) }
+.dsh-gpt-panel [data-proxy-mode][aria-pressed=true] {
+  color: inherit; background: light-dark(#fff,#595a60); box-shadow: 0 1px 3px #0001; font-weight: 600
+}
+.dsh-gpt-panel fieldset:disabled .yg-modes { opacity: .65 }
+.dsh-gpt-panel [data-section=standalone-proxy] .yg-caption { margin-bottom: 0 }
+.dsh-gpt-panel .yg-policy, .dsh-gpt-panel .yg-priority { border-top: 1px solid var(--yg-line); padding-top: 14px }
+.dsh-gpt-panel .yg-setting { display: flex; align-items: center; justify-content: space-between; gap: 14px; cursor: pointer }
+.dsh-gpt-panel .yg-help { display: block; color: var(--yg-dim); font-size: 12px; margin-top: 1px }
+.dsh-gpt-panel .yg-setting select { font-size: 12px; padding: 3px 6px; border-radius: 7px }
+.dsh-gpt-panel .yg-setting[data-disabled] { opacity: .58; cursor: default }
+.dsh-gpt-panel .yg-switch {
+  flex: none; appearance: none; border-radius: 12px; width: 33px; height: 20px; cursor: pointer;
+  background: color-mix(in srgb, currentColor 25%, transparent); margin: 0; padding: 3px; border: none;
+}
+.dsh-gpt-panel .yg-switch:checked { background: light-dark(#078466,#34b795) }
+.dsh-gpt-panel .yg-switch::before { content: ""; display: block; width: 14px; height: 14px; border-radius: 50%; background: white; box-shadow: 0 1px 2px #0002 }
+.dsh-gpt-panel .yg-switch:checked::before { transform: translateX(13px) }
+.dsh-gpt-panel .yg-switch:disabled { cursor: default }
+@media (forced-colors: active) {
+  .dsh-gpt-panel .yg-switch { appearance: auto }
+  .dsh-gpt-panel .yg-switch::before { display: none }
+  .dsh-gpt-panel [data-proxy-mode][aria-pressed=true] { outline: 2px solid Highlight }
+}
+.dsh-gpt-panel .yg-context-controls { display: flex; gap: 7px; align-items: center; flex-wrap: wrap }
+@container (max-width: 390px) {
+  .dsh-gpt-panel .yg-context-controls .dsh-gpt-select { flex-basis: 100% !important }
+  .dsh-gpt-panel .yg-modes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)) }
+  .dsh-gpt-panel [data-proxy-mode]:last-child { grid-column: 1 / -1 }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .dsh-gpt-panel button, .dsh-gpt-panel .yg-disclosure { transition: background-color 110ms ease }
+  .dsh-gpt-panel .dsh-gpt-collapse-btn > svg:last-child { transition: transform 130ms ease }
+  .dsh-gpt-panel .yg-meter > div { transition: width 160ms ease }
+}
+@media (prefers-reduced-motion:reduce) { .dsh-gpt-spin { animation: none } }
+`
 
     function ensureBadgeStyles() {
       if (typeof document === 'undefined' || !document.head) return null

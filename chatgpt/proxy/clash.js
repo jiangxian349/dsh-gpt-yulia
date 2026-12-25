@@ -10,7 +10,7 @@ const PREFERRED_GROUP_PATTERN = /^(?:proxy|proxies|节点选择|🚀\s*节点选
 const OWN_SIDECAR_PIPE_PATTERN = /^dsh-(?:agy|gpt)-mihomo-/i
 
 /** Perform an HTTP request over either a Windows named pipe / Unix socket or TCP host:port. */
-export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined, timeoutMs = 5000 } = {}) {
+export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined, timeoutMs = 5000, signal } = {}) {
   return new Promise((resolve, reject) => {
     const headers = {}
     let payload
@@ -25,6 +25,7 @@ export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined,
       ? { socketPath: conn.target, path: reqPath, method, headers }
       : { hostname: conn.hostname, port: conn.port, path: reqPath, method, headers }
 
+    if (signal) options.signal = signal
     let settled = false, deadline
     const finish = (err, value) => {
       if (settled) return

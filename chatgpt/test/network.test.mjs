@@ -628,3 +628,43 @@ test('a forced Clash refresh supersedes older lookups in the same route generati
     assert.equal(resolvers.length, 2)
   }
 })
+
+test('closing the proxy cancels shared probes, drops late data and prevents reopening', async () => {
+  let probes = 0, stops = 0, signal, finish
+  const pending = new Promise(resolve => { finish = resolve })
+  const manager = new ProxyManager({
+    getProxyConfig: () => ({ mode: 'clash_isolated', isolated: {} }),
+    deps: {
+      sidecar: { getController: () => ({}), stop: async () => { stops++ } },
+      mihomoRequest: async (_, __, opts) => { probes++; signal = opts.signal; return pending },
+    },
+  })
+  const jobs = Array.from({ length: 40 }, () => manager.measure('same'))
+  await Promise.all([manager.close(), manager.close()])
+  finish({ status: 200, json: { delay: 90 } })
+  const values = await Promise.all(jobs)
+  assert.equal(probes, 1)
+  assert.equal(stops, 1)
+  assert.equal(signal.aborted, true)
+  assert.ok(values.every(v => v === null))
+  assert.equal(manager.delays.size, 0)
+  assert.equal(await manager.measure('late'), null)
+  await assert.rejects(manager.resolveUpstream(), /关闭/)
+  await assert.rejects(manager.ensureGateway(), /关闭/)
+})
+
+test('expired local delay data is freed without discarding fresh measurements', async t => {
+  const manager = new ProxyManager({
+    getProxyConfig: () => ({ mode: 'clash_isolated', isolated: {} }),
+    deps: { sidecar: { stop: async () => {}, getClashState: async () => ({
+      nodes: [{ name: 'fresh' }, { name: 'old', delay: 120 }], activeNode: 'fresh',
+    }) } },
+  })
+  t.after(() => manager.close())
+  const at = Date.now() - 301_000
+  for (let i = 0; i < 2000; i++) manager.delays.set('stale' + i, { at, ms: 40 })
+  manager.delays.set('old', { at, ms: 60 })
+  manager.delays.set('fresh', { at: Date.now(), ms: 75 })
+  assert.deepEqual((await manager.isolatedNodes()).map(n => n.delay), [75, 120])
+  assert.equal(manager.delays.size, 1)
+})

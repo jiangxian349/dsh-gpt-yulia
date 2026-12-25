@@ -1338,3 +1338,18 @@ test('a cancelled or invalidated tool stream cannot finish dispatching after DSH
     assert.equal(runtime.stats.toolSteps + runtime.sessions.size + runtime.threads.size + runtime.locks.size, 0)
   }
 })
+
+test('concurrent unload waits for the Codex child to close even without a home cleanup hook', async t => {
+  const { runtime, run } = setup(t)
+  await run([user('hello')])
+  let closed = false
+  runtime.rpc.child.once('close', () => { closed = true })
+  const done = runtime.close()
+  assert.equal(done, runtime.close())
+  await done
+  assert.equal(closed, true)
+  assert.equal(runtime.rpc.pending.size, 0)
+  assert.equal(runtime.sessions.size, 0)
+  assert.equal(runtime.threads.size, 0)
+  assert.equal(runtime.locks.size, 0)
+})

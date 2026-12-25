@@ -19,6 +19,24 @@ export function usageOf(last) {
 
 // A Codex turn spans multiple DSH streams. Only the stream which receives a tool
 // result may answer its parked JSON-RPC request. Never execute the tool here.
+// Only queue frames consumed by step(). Turn admission and tool waits can both
+// pause the consumer while the transport continues to deliver notifications.
+function isTurnFrame(method, params) {
+  switch (method) {
+    case 'item/agentMessage/delta':
+    case 'item/reasoning/summaryTextDelta':
+    case 'thread/tokenUsage/updated':
+    case 'item/tool/call':
+    case 'thread/compacted':
+    case 'turn/completed':
+      return true
+    case 'item/started': return params.item?.type === 'contextCompaction'
+    case 'item/completed': return params.item?.type === 'contextCompaction' || params.item?.type === 'agentMessage'
+    case 'error': return !params.willRetry
+    default: return false
+  }
+}
+
 export class Conversation {
   queue = []
   calls = new Map()
@@ -63,6 +81,7 @@ export class Conversation {
     if (this.closed) return false
     const { id, method, params } = event
     if (id != null && method !== 'item/tool/call') return false
+    if (!isTurnFrame(method, params)) return true
     // stdout may deliver start, tool and compaction frames in one read.
     // Bind the turn before any frame can change state or reserve a call ID.
     if (this.starting) {

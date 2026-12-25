@@ -487,10 +487,14 @@ export class Runtime {
     // Only count admitted threads. The per-session locks also include requests
     // that are still authenticating and haven't asked for a slot yet.
     if (this.sessions.size + this.creating >= this.maxThreads) {
-      const idle = [...this.sessions].filter(([k, s]) => !this.locks.has(k) && !s.calls.size)
-        .sort((a, b) => a[1].lastUsed - b[1].lastUsed)
-      if (!idle.length) return false
-      this.drop(idle[0][0])
+      let candidate, oldest = Infinity
+      for (const [key, session] of this.sessions) {
+        if (session.lastUsed >= oldest || this.locks.has(key) || session.calls.size) continue
+        oldest = session.lastUsed
+        candidate = key
+      }
+      if (candidate === undefined) return false
+      this.drop(candidate)
     }
     this.creating++
     return true
@@ -772,7 +776,11 @@ export class Runtime {
     }
   }
 
-  async close() {
+  close() {
+    return this.closing ??= this.#shutdown()
+  }
+
+  async #shutdown() {
     this.stopped = true
     this.cancelStatus()
     clearInterval(this.sweep)

@@ -95,3 +95,18 @@ test('truncated responses release both switching and unload, even for an active 
   assert.equal(runtime.switching, null)
   assert.equal(runtime.config.proxy.mode, 'clash_isolated')
 })
+
+test('aborting a probe releases the in-flight controller socket', { timeout: 2000 }, async t => {
+  const server = http.createServer()
+  server.listen(0, '127.0.0.1')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  await once(server, 'listening')
+  const controller = new AbortController()
+  const sent = once(server, 'request')
+  const pending = mihomoRequest({ hostname: '127.0.0.1', port: server.address().port }, '/probe', { signal: controller.signal })
+  const [, res] = await sent
+  const closed = once(res, 'close')
+  controller.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  await closed
+})

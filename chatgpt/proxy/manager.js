@@ -55,13 +55,19 @@ export class ProxyManager {
     this.lastFallbackWarning = ''
     this.lastResolved = null
     this.delays = new Map()
+    this.probes = new Map()
   }
 
   invalidateCache() {
     this.clashCache = { at: 0, state: null }
   }
 
+  ensureOpen() {
+    if (this.closed) throw new Error('插件网络服务已关闭。')
+  }
+
   async ensureGateway() {
+    this.ensureOpen()
     return this.gateway.start()
   }
 
@@ -105,6 +111,7 @@ export class ProxyManager {
 
   /** Resolve the active upstream for each new gateway connection. */
   async resolveUpstream({ bypassCache = false, config: pCfg = this.getProxyConfig(), preview = false } = {}) {
+    this.ensureOpen()
     const generation = this.gateway.generation
     const read = preview ? null : ++this.routeRead
     const mode = pCfg?.mode || 'inherit'
@@ -150,6 +157,7 @@ export class ProxyManager {
       }
     } else if (mode === 'clash_isolated') {
       const started = await this.sidecar.ensureStarted(this.isolatedOptions(pCfg))
+      this.ensureOpen()
       if (started.ok && started.port > 0 && started.activeNode && !['DIRECT', 'REJECT'].includes(started.activeNode)) {
         const url = `http://127.0.0.1:${started.port}`
         result = {
@@ -245,6 +253,7 @@ export class ProxyManager {
   }
 
   recordRoute(result) {
+    if (this.closed) return
     this.lastResolved = result
     this.lastFallbackWarning = result.fallbackUsed ? result.warning : ''
   }
@@ -272,6 +281,7 @@ export class ProxyManager {
   }
 
   async syncNodes() {
+    this.ensureOpen()
     const cfg = this.getProxyConfig()
     if (cfg.mode !== 'clash_isolated') throw new Error('请先启用独享 Mihomo。')
     const result = await this.sidecar.syncConfig({ ...this.isolatedOptions(cfg), force: true })
@@ -284,7 +294,7 @@ export class ProxyManager {
       if (result.restored) throw new Error('新节点不可用，已恢复原配置和节点。')
       throw new Error('同步失败。' + isolatedIssue(result.error))
     }
-    this.delays.clear()
+    this.resetMeasurements()
     this.gateway.resetActiveTunnels('sync')
     const route = await this.resolveUpstream({ bypassCache: true })
     if (route.mode === 'error' || route.source !== 'clash_isolated') throw new Error('同步后未能确认独享节点，请诊断当前连接。')
@@ -294,30 +304,53 @@ export class ProxyManager {
 
   async isolatedNodes(includeDisabled = false) {
     const cfg = this.getProxyConfig()
-    if (cfg.mode !== 'clash_isolated') return []
+    if (this.closed || cfg.mode !== 'clash_isolated') return []
     const blocked = new Set(this.isolatedOptions(cfg).disabledNodes ?? [])
     const state = await this.sidecar.getClashState()
+    if (this.closed) return []
+    const cutoff = Date.now() - 300_000
+    for (const [name, entry] of this.delays) if (entry.at <= cutoff) this.delays.delete(name)
     return state.nodes.filter(n => !n.isSpecial && (includeDisabled || !blocked.has(n.name)))
       .map(n => {
         const measurement = this.delays.get(n.name)
-        const recent = measurement && Date.now() - measurement.at < 300_000
         return { name: n.name, type: n.type, disabled: blocked.has(n.name), active: n.name === state.activeNode,
-          delay: recent ? measurement.ms : n.delay || null, failed: Boolean(recent && !measurement.ms) }
+          delay: measurement ? measurement.ms : n.delay || null, failed: Boolean(measurement && !measurement.ms) }
       })
   }
 
+  resetMeasurements() {
+    for (const probe of this.probes.values()) probe.controller.abort()
+    this.probes.clear()
+    this.delays.clear()
+  }
+
   async measure(name) {
-    const controller = this.sidecar.getController()
-    if (!controller || this.getProxyConfig().mode !== 'clash_isolated') return null
+    if (this.closed || this.getProxyConfig().mode !== 'clash_isolated') return null
+    const pending = this.probes.get(name)
+    if (pending) return pending.job
+    const endpoint = this.sidecar.getController()
+    if (!endpoint) return null
+    const controller = new AbortController()
+    const job = this.#probe(endpoint, name, controller.signal)
+    this.probes.set(name, { job, controller })
+    try {
+      return await job
+    } finally {
+      if (this.probes.get(name)?.job === job) this.probes.delete(name)
+    }
+  }
+
+  async #probe(controller, name, signal) {
     const req = this.deps.mihomoRequest ?? mihomoRequest
     const endpoint = this.sidecar.nodeDelayPath?.(name) ?? '/proxies/' + encodeURIComponent(name) + '/delay'
     const path = endpoint + '?timeout=3000&url=' + encodeURIComponent('https://chatgpt.com/')
     let delay = null
     try {
-      const res = await req(controller, path, { timeoutMs: 4000 })
+      const res = await req(controller, path, { timeoutMs: 4000, signal })
       const ms = res.json?.delay
       if (res.status === 200 && Number.isFinite(ms) && ms > 0) delay = ms
     } catch { /* Unreachable */ }
+    if (signal.aborted) return null
     this.delays.set(name, { at: Date.now(), ms: delay })
     return delay
   }
@@ -396,7 +429,9 @@ export class ProxyManager {
   async applyConfig(nextProxyCfg = null) {
     const cfg = nextProxyCfg ?? this.getProxyConfig()
     this.invalidateCache()
+    this.ensureOpen()
     if (cfg?.mode !== 'clash_isolated') {
+      this.resetMeasurements()
       await this.sidecar.stop()
     }
     const resolved = await this.resolveUpstream({ bypassCache: true, config: cfg })
@@ -404,9 +439,14 @@ export class ProxyManager {
     return resolved
   }
 
-  async close() {
+  close() {
+    if (this.closing) return this.closing
     this.closed = true
-    await Promise.all([this.gateway.close(), this.stopSidecar()])
+    this.resetMeasurements()
+    this.invalidateCache()
+    this.lastResolved = null
+    this.lastFallbackWarning = ''
+    return this.closing = Promise.all([this.gateway.close(), this.stopSidecar()]).then(() => {})
   }
 
   async stopSidecar() {

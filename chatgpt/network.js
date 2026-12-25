@@ -208,7 +208,10 @@ async function change(runtime, request) {
     runtime.rpc?.close()
   }
   manager.gateway.resetActiveTunnels('network-settings')
-  if (next.mode !== 'clash_isolated' && prev.mode === 'clash_isolated') await manager.sidecar.stop()
+  if (next.mode !== 'clash_isolated' && prev.mode === 'clash_isolated') {
+    manager.resetMeasurements()
+    await manager.sidecar.stop()
+  }
 }
 
 export async function networkControl(runtime, request) {

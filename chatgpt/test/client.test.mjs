@@ -115,7 +115,8 @@ async function mount(t, respond, timers = {}, host = {}) {
       draw()
     }
   }
-  t.after(() => cleanups.forEach(fn => fn?.()))
+  const dispose = () => cleanups.splice(0).forEach(fn => fn?.())
+  t.after(dispose)
   const all = (n = tree) => n?.type ? [n, ...n.children.flatMap(c => c == null ? [] : all(c))] : []
   const text = (n = tree) => n?.type ? n.children.map(c => c == null ? '' : text(c)).join('') : typeof n === 'string' ? n : ''
   const find = (key, value, root) => all(root).find(n => n.props[key] === value)
@@ -128,7 +129,7 @@ async function mount(t, respond, timers = {}, host = {}) {
   const expand = id => click(find('aria-expanded', 'false', find('data-collapsible', id)))
   draw()
   await flush()
-  return { actions, text, all, find, button, click, expand, flush }
+  return { actions, text, all, find, button, click, expand, flush, dispose }
 }
 
 test('Pro uses a single full-width weekly card, retains 0%, and clears it after switching plans', async t => {
@@ -829,4 +830,38 @@ test('a timed-out switch with the target active distinguishes the route from the
   assert.match(top, /已确认当前节点为 B.*保存结果待确认/)
   assert.doesNotMatch(top, /未切换到 B|未能确认切换到 B|已验证/)
   assert.deepEqual(ui.actions.map(a => a.action), ['read','select','read'])
+})
+
+test('closing the last panel cancels both stale API reads without awaiting their deadlines', async t => {
+  const signals = new Map()
+  const ui = await mount(t, (route, body, signal) => {
+    signals.set(route, signal)
+    return new Promise(() => {})
+  }, panelClock())
+  assert.equal(signals.size, 2)
+  ui.dispose()
+  await new Promise(resolve => setImmediate(resolve))
+  for (const [route, signal] of signals) assert.equal(signal.aborted, true, route)
+})
+
+test('closing settings during save neither cancels nor repeats the write', async t => {
+  let saved, writeSignal
+  const state = { ok: true, mode: 'inherit', contextSettings: {
+    mode: 'manual', model: 'test', contextWindow: 128000, advertised: 128000, maximum: 512000,
+  } }
+  const ui = await mount(t, (route, body, signal) => {
+    if (route === 'status' || body.action === 'read') return state
+    writeSignal = signal
+    return new Promise(resolve => { saved = resolve })
+  }, panelClock())
+  await ui.expand('context')
+  ui.find('aria-label', '上下文窗口').props.onChange({ target: { value: '200000' } })
+  await ui.flush()
+  const job = ui.find('aria-label', '保存上下文窗口').props.onClick()
+  ui.dispose()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(writeSignal.aborted, false)
+  saved(state)
+  await job
+  assert.deepEqual(ui.actions, [{ action: 'read' }, { action: 'context', contextWindow: 200000 }])
 })

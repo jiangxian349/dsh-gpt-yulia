@@ -219,3 +219,28 @@ test('a new partial answer following a previous final item still needs its own c
   })
   await assert.rejects(read(stream), { code: 'INVALID_RESPONSE' })
 })
+
+test('irrelevant notification bursts do not accumulate before turn admission or during tool waits', () => {
+  const s = new Conversation({ closed: true }, 'thread', 'signature', new Map())
+  s.active = true
+  const burst = () => {
+    for (let i = 0; i < 10000; i++) {
+      s.receive({ method: 'thread/status/changed', params: { turnId: 'turn', status: i } })
+      s.receive({ method: 'item/started', params: { turnId: 'turn', item: { type: 'agentMessage' } } })
+    }
+  }
+  s.starting = []
+  burst()
+  const output = { method: 'item/agentMessage/delta', params: { turnId: 'turn', delta: 'ok' } }
+  s.receive(output)
+  assert.equal(s.starting.length, 1)
+  assert.equal(s.starting[0], output)
+  s.starting = null
+  s.turnId = 'turn'
+  burst()
+  s.receive(output)
+  assert.equal(s.queue.length, 1)
+  assert.equal(s.queue[0].event, output)
+  assert.equal(s.receive({ id: 23, method: 'future/approval', params: {} }), false)
+  s.close()
+})

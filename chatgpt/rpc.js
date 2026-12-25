@@ -81,12 +81,9 @@ export class AppServer {
       cleanup?.()
       throw error
     }
-    if (cleanup) {
-      this.disposed = new Promise(resolve => child.once('close', () => {
-        cleanup()
-        resolve()
-      }))
-    }
+    this.disposed = new Promise(resolve => child.once('close', () => {
+      try { cleanup?.() } finally { resolve() }
+    }))
     child.on('error', e => this.close(e))
     child.stdin.on('error', e => this.close(e))
     child.on('exit', () => this.close())
@@ -161,7 +158,6 @@ export class AppServer {
   }
 
   async waitForDisposal() {
-    if (!this.disposed) return
     let timer
     try {
       await Promise.race([this.disposed, new Promise(resolve => { timer = setTimeout(resolve, 1500) })])
