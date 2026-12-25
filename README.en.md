@@ -45,6 +45,8 @@ Manual mode sets `contextWindowMode` to `"manual"` and stores the desired usable
 
 The panel follows the selected GPT model before the first message. Changes apply to newly prepared requests. A prepared request and its tool results keep the original window. On replay the adapter preserves the order of text and images within each message. After a window change it rebuilds threads from DSH history as needed and ignores incompatible estimates or measurements above the current model maximum.
 
+The [local benchmark guide](tools/perf/README.md) covers offline screenshots, interleaved comparisons and CSV output.
+
 Run `npm test` offline. Use `npm run test:dsh:offline` with an installed DSH runtime and mock Codex. For custom paths set `DSH_LIB` to the unpacked `@deepseek-ai` directory or `DSH_ASAR` to the desktop archive. The archive loader uses Node's module hooks and was tested with Node 24.15.0 on Windows.
 
 Use `npm run test:codex:local` to inspect requests from a real Codex process with a temporary home, dummy account and a loopback test service. Run `npm run test:soak:offline` for simulated tool rounds and `npm run test:mihomo:local` to exercise the installed core with local fixtures. Optional live scripts consume ChatGPT quota. Use `npm run test:real` for the adapter, `npm run test:roles` for live instruction updates and tool-result recovery, `npm run test:dsh` for an isolated DSH runtime, `npm run test:summary` for compaction, `npm run test:long` for 262 KB of history, and `npm run test:soak` for concurrent tool rounds.

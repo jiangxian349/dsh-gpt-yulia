@@ -91,11 +91,19 @@ async function workload() {
     assert.equal(runtime.sessions.size,10)
     assert.equal(runtime.locks.size+runtime.creating+runtime.waiting.size,0)
     for(const s of runtime.sessions.values()) assert.equal(s.calls.size+s.pendingRpc.size+s.operations.size+s.queue.length,0)
-    return {toolBatchMs,shortMs,longMs,statusCachedMs:statusMs,retainedHeap:retained.heapUsed,
+    const sample = {toolBatchMs,shortMs,longMs,statusCachedMs:statusMs,retainedHeap:retained.heapUsed,
       endHeap:stats.heapUsed,peakRss:process.resourceUsage().maxRSS*1024}
+    if (kind === 'memory') {
+      // Supplemental only. Keep post-GC figures separate from normal trials.
+      const settled = gc()
+      sample.afterGcHeap = settled.heapUsed
+      sample.afterGcRss = settled.rss
+      sample.afterGcExternal = settled.external
+    }
+    return sample
   } finally {await runtime.close()}
 }
-if(kind==='cold'||kind==='workload') {
+if(kind==='cold'||kind==='workload'||kind==='memory') {
   const sample=await (kind==='cold'?cold():workload())
   console.log(JSON.stringify(sample))
 } else {
