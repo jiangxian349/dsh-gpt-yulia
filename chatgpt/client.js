@@ -3,6 +3,125 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+
+    // This small client-side history survives an unresponsive backend. Record
+    // timing and fixed operation names only, never a body or error message.
+    const recentReads = []
+    function traceRead(operation) {
+      const started = Date.now()
+      const item = { at: new Date(started).toISOString(), operation, state: 'pending' }
+      recentReads.push(item)
+      if (recentReads.length > 32) recentReads.shift()
+      return (ok, status) => {
+        item.state = ok ? 'ok' : 'failed'
+        item.elapsedMs = Math.max(0, Date.now() - started)
+        if (Number.isInteger(status)) item.http = status
+      }
+    }
+
+    const LOG_PLUGIN = 'dsh-gpt-yulia'
+    async function collectLogs(controller) {
+      const { signal } = controller
+      let interrupt
+      const cancelled = new Promise(resolve => {
+        interrupt = () => resolve({ unavailable: 'timeout' })
+        signal.addEventListener('abort', interrupt, { once: true })
+      })
+      const timer = window.setTimeout(() => controller.abort(), 5000)
+      const read = async () => {
+        const response = await fetch('/api/dsh-gpt-yulia/logs', {
+          method: 'POST', body: '{}', headers: { 'content-type': 'application/json' },
+          cache: 'no-store', signal,
+        })
+        if (!response.ok) return { unavailable: 'http', http: response.status }
+        const data = await response.json().catch(() => null)
+        if (!data?.ok || data.report?.schema !== 1 || data.report.plugin !== LOG_PLUGIN) {
+          return { unavailable: 'invalid_response' }
+        }
+        return { server: data.report }
+      }
+      try {
+        return await Promise.race([read().catch(() => ({ unavailable: 'network' })), cancelled])
+      } finally {
+        window.clearTimeout(timer)
+        signal.removeEventListener('abort', interrupt)
+      }
+    }
+
+    async function downloadLogs(data) {
+      const exportedAt = new Date().toISOString()
+      const name = LOG_PLUGIN + '-logs-' + exportedAt.replace(/[:.]/g, '-') + '.json'
+      const requests = recentReads.map(item => item.state === 'pending'
+        ? { ...item, elapsedMs: Math.max(0, Date.parse(exportedAt) - Date.parse(item.at)) } : item)
+      const contents = { plugin: LOG_PLUGIN, exportedAt, client: { requests }, ...data }
+      const mediaType = 'application/json'
+      const blob = new window.Blob([JSON.stringify(contents, null, 2) + '\n'], { type: mediaType })
+      const url = window.URL.createObjectURL(blob)
+      const desktop = window.dshDesktop?.fileActions
+      if (typeof desktop?.save === 'function') {
+        try {
+          const result = await desktop.save({ url, name, mediaType, mode: 'download' })
+          if (result?.status === 'cancelled') return '已取消导出'
+          if (result?.status !== 'saved') throw new Error('save')
+          const filename = result.path?.split(/[\\/]/).pop() || name
+          return '已保存到下载文件夹 · ' + filename
+        } finally {
+          window.URL.revokeObjectURL(url)
+        }
+      }
+      // Web clients have no access to the Desktop save bridge.
+      try {
+        const a = document.createElement('a')
+        a.href = url
+        a.download = name
+        document.body.appendChild(a)
+        try { a.click() } finally { a.remove() }
+        return '已请求下载 · ' + name
+      } finally {
+        window.setTimeout(() => window.URL.revokeObjectURL(url), 1000)
+      }
+    }
+
+    function useLogExport() {
+      const active = React.useRef(null)
+      const [state, setState] = React.useState(null)
+      React.useEffect(() => () => {
+        const pending = active.current
+        active.current = null
+        pending?.abort()
+      }, [])
+      const save = async () => {
+        if (active.current) return
+        const controller = new window.AbortController()
+        active.current = controller
+        setState({ busy: true })
+        try {
+          const data = await collectLogs(controller)
+          if (active.current !== controller) return
+          const result = await downloadLogs(data)
+          if (active.current === controller) {
+            const partial = data.unavailable && result !== '已取消导出'
+            setState({ text: (partial ? '插件接口不可用，仅含界面请求记录。' : '') + result, partial })
+          }
+        } catch {
+          if (active.current === controller) setState({ error: true, text: '导出失败，请检查下载权限或磁盘空间后重试。' })
+        } finally {
+          if (active.current === controller) active.current = null
+        }
+      }
+      return {
+        button: h('button', {
+          type: 'button', className: 'dsh-gpt-btn', 'data-action': 'export-logs',
+          title: '保存本机诊断与连接记录。排除聊天内容、工具参数、账号和节点地址。',
+          disabled: !!state?.busy, 'aria-busy': !!state?.busy, onClick: save,
+        }, state?.busy ? '导出中…' : '导出详细日志'),
+        notice: state?.text && h('div', {
+          role: state.error ? 'alert' : 'status', 'data-log-notice': true,
+          style: { fontSize: '12px', marginBottom: '8px', overflowWrap: 'anywhere',
+            color: state.error ? COLOR_ERR : state.partial ? COLOR_WARN : COLOR_MUTED },
+        }, state.text),
+      }
+    }
     const listeners = new Set()
     const STATUS_TIMEOUT_MS = 25_000
     let snapshot = { busy: false, data: null, error: '', at: 0, check: 0, diagnosisAt: null }
@@ -18,6 +137,8 @@ window.__ModuleLoader__.load({
     // Some desktop transports can leave fetch() or res.json() pending across
     // a reload. Bound both stages even if the transport ignores AbortSignal.
     async function post(route, body, controller = new window.AbortController()) {
+      const done = traceRead(route === 'network' && ['read','policy','priority','save','sync','select',
+        'context','diagnose','repair','measure','measureAll','testCustom'].includes(body.action) ? body.action : route)
       const { signal } = controller
       const timeout = route === 'status' ? STATUS_TIMEOUT_MS : body.action === 'read' ? 10_000 : 40_000
       let cancel
@@ -29,7 +150,12 @@ window.__ModuleLoader__.load({
       })
       const deadline = window.setTimeout(() => controller.abort(), timeout)
       try {
-        return await Promise.race([fetchJson(route, body, signal), aborted])
+        const data = await Promise.race([fetchJson(route, body, signal), aborted])
+        done(true)
+        return data
+      } catch (error) {
+        done(false, error?.http)
+        throw error
       } finally {
         window.clearTimeout(deadline)
         signal.removeEventListener('abort', cancel)
@@ -58,12 +184,13 @@ window.__ModuleLoader__.load({
             })
             continue
           }
-          throw new Error('DSH 尚未加载 ChatGPT 插件接口。请等待热重载完成，再点右上角「刷新」。')
+          throw Object.assign(new Error('DSH 尚未加载 ChatGPT 插件接口。请等待热重载完成，再点右上角「刷新」。'), { http: 404 })
         }
-        if (res.status === 403) throw new Error('仅 DSH 本机所有者可以访问 ChatGPT 插件设置。')
+        if (res.status === 403) throw Object.assign(new Error('仅 DSH 本机所有者可以访问 ChatGPT 插件设置。'), { http: 403 })
         const data = await res.json().catch(() => null)
         if (!res.ok || !data?.ok) {
           const error = new Error(data?.error || 'DSH 插件接口响应异常（HTTP ' + res.status + '）。')
+          error.http = res.status
           error.retryRoute = data?.retryRoute === true
           error.loginRejected = data?.code === 'INVALID_CREDENTIAL'
           throw error
@@ -427,9 +554,11 @@ window.__ModuleLoader__.load({
       const showReport = report && !doc.previousReport
       const statusTone = showReport ? (report.ok ? COLOR_OK : COLOR_WARN) : doc.tone
       const summaryText = showReport ? report.summary : doc.summary
+      const logExport = useLogExport()
       return h('div', { 'data-section': 'diagnosis' },
         h(SectionTitle, {
-          action: h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+          action: h('div', { className: 'yg-diagnosis-actions' },
+            logExport.button,
             h('button', {
               type: 'button',
               className: 'dsh-gpt-btn',
@@ -443,6 +572,7 @@ window.__ModuleLoader__.load({
               onClick: () => doc.handleRunDoctor('repair'),
             }, doc.runningAction === 'repair' ? '修复中…' : '诊断并修复')),
         }, '诊断与修复'),
+        logExport.notice,
 
         h('div', { className: 'yg-diagnosis' },
           h('div', { className: 'yg-health' },
@@ -1524,6 +1654,7 @@ window.__ModuleLoader__.load({
 .dsh-gpt-panel .yg-updated { font-size: 12px; color: var(--yg-dim) }
 .dsh-gpt-panel .yg-actions { display: flex; align-items: center; gap: 10px }
 .dsh-gpt-panel .yg-section-title { margin: 20px 0 9px }
+.dsh-gpt-panel .yg-diagnosis-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
 .dsh-gpt-panel h3 { font-size: 14px }
 .dsh-gpt-panel .yg-diagnosis, .dsh-gpt-panel .yg-window, .dsh-gpt-panel .yg-quota-note,
 .dsh-gpt-panel [data-section=collapsibles] { background: var(--yg-tint); border: 1px solid var(--yg-line); border-radius: 13px }
@@ -1618,6 +1749,8 @@ window.__ModuleLoader__.load({
 .dsh-gpt-panel [data-node-list][data-compact] .dsh-gpt-node-type { display: none }
 
 @container (max-width: 445px) {
+  .dsh-gpt-panel .yg-diagnosis-actions { width: 100% }
+  .dsh-gpt-panel .yg-diagnosis-actions button { flex: 1 0 auto; padding-inline: 7px }
   .dsh-gpt-panel .dsh-gpt-collapse-btn { grid-template-columns: 18px minmax(0, 1fr); gap: 2px 9px; padding-left: 12px }
   .dsh-gpt-panel .yg-disclosure-summary { grid-area: 2 / 2; text-align: left; white-space: normal; overflow-wrap: anywhere }
   .dsh-gpt-panel .yg-detail { padding: 2px 12px 14px }

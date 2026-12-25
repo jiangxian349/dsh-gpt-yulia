@@ -1,20 +1,22 @@
 # dsh-gpt-yulia
 
-> **Rust 2.0.0**. Install the npm package or release ZIP for the prebuilt Windows x64 kernel. A Git checkout uses the JavaScript fallback until you build the native library. Enable one copy, then hot reload in DSH. See [installation and rollback](RUST.md).
+> **Rust 2.1.0**. Install the npm package or release ZIP for the prebuilt Windows x64 kernel. A Git checkout uses the JavaScript fallback until you build the native library. Enable one copy, then hot reload in DSH. See [installation and rollback](RUST.md).
 
 Select **ChatGPT (Yulia)** in DeepSeek Harness (DSH) to use the models exposed by your local Codex ChatGPT sign-in. The provider ID is `chatgpt-yulia`. Enable only one copy of `dsh-gpt-yulia`. Other providers may stay enabled.
+
+In **Settings → ChatGPT subscription → Diagnostics**, select **导出详细日志** to download a local JSON report before reloading the plugin. It includes bridge and tool timings, error codes and up to 256 recent events per bridge. If the backend does not respond, the file contains only panel request metadata. Messages, tool payloads, credentials, account names and proxy addresses are excluded.
 
 ## Setup
 
 1. Use Node.js 20.12+ and a Codex version that supports `isolatedDynamicTools` and `thread/inject_items`. This release was tested offline on Windows with the DSH runtime and a mock Codex process.
 2. Sign in to ChatGPT in Codex. You can check the session with `codex login status`. API key accounts are rejected.
-3. [Download the 2.0.0 ZIP](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v2.0.0/dsh-gpt-yulia-2.0.0.zip) and extract it into a separate folder. In DSH Settings → Plugins, add the absolute path of the folder containing both `package.json` and `chatgpt/`, enable the plugin and hot reload.
+3. [Download the 2.1.0 ZIP](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v2.1.0/dsh-gpt-yulia-2.1.0.zip) and extract it into a separate folder. In DSH Settings → Plugins, add the absolute path of the folder containing both `package.json` and `chatgpt/`, enable the plugin and hot reload.
 4. Pick a model under ChatGPT (Yulia). The ChatGPT subscription panel refreshes the catalog and quota windows. The badge shows remaining quota for this provider.
 
 For an [npm installation](https://www.npmjs.com/package/dsh-gpt-yulia), use this command in a persistent folder in place of the ZIP in step 3.
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@2.0.0
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@2.1.0
 ```
 
 Add the absolute path of `dsh-plugins/node_modules/dsh-gpt-yulia` to DSH, enable the plugin and hot reload it. Keep only one installation of this plugin enabled.

@@ -1,6 +1,6 @@
 # dsh-gpt-yulia
 
-> **Rust 2.0.0**　Windows x64 请使用下方的 npm 包或 Release 安装 ZIP。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
+> **Rust 2.1.0**　Windows x64 请使用下方的 npm 包或 Release 安装 ZIP。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
 
 在 DeepSeek Harness（DSH）的模型菜单里选择 **ChatGPT (Yulia)**，就能使用本机 Codex 通过 ChatGPT 登录后列出的 GPT 模型。DSH 继续负责工具审批、执行和展示。
 
@@ -10,13 +10,13 @@
 
 1. 准备 DeepSeek Harness 和支持 `isolatedDynamicTools` 与 `thread/inject_items` 的 Codex。本版在 Windows 上使用 DSH 运行库和模拟 Codex 完成离线回归。开发环境使用 Node.js 20.12 以上。
 2. 确保 Codex 已使用 ChatGPT 账号登录。终端里可用 `codex login status` 检查，未登录时运行 `codex login`。插件不接收 API Key，也不需要粘贴 Cookie 或令牌。
-3. [下载 2.0.0 安装包](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v2.0.0/dsh-gpt-yulia-2.0.0.zip) 并解压到独立目录，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
+3. [下载 2.1.0 安装包](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v2.1.0/dsh-gpt-yulia-2.1.0.zip) 并解压到独立目录，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
 4. 在模型菜单选择 **ChatGPT (Yulia)** 下的模型和思考强度。打开「设置 → ChatGPT 订阅」可以刷新模型列表和可用额度。
 
 也可用 [npm 安装包](https://www.npmjs.com/package/dsh-gpt-yulia) 替代第 3 步的 ZIP。在准备长期存放插件的目录中运行以下命令。
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@2.0.0
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@2.1.0
 ```
 
 在 DSH 中添加 `dsh-plugins/node_modules/dsh-gpt-yulia` 的绝对路径，启用并热重载。已通过 ZIP 或 Git 启用同一插件时，只保留一个安装来源。
@@ -32,6 +32,7 @@ npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save
 - 展开 **上下文窗口**，选择预设或「自定义」，输入 `512000`、`512,000` 或 `512K`，点击「保存并应用」。设置作用于本插件的所有模型，在下一次发送消息时更新对话中的上下文条。点「恢复自动」可取消手动设置。等待当前生成和工具回传结束后再调节，无需重启。
 - 主会话切换 GPT 模型时，设置页立即显示所选模型的窗口和上限。DSH 已经准备好的请求和工具回传沿用原窗口，新设置从下一次准备请求开始生效。模型上限降低时，旧的窗口记录不能突破新上限。
 - **立即诊断**检查代理、额度、登录与 Codex 进程，点「诊断详情」展开各层结果。「诊断并修复」在空闲时清理旧连接并重新连接 Codex。若仍有网络故障，且已启用独享节点自动切换，会按优先级试用一个可达节点并复查四层状态，保留原首选项。仅额度不可用、限流或登录失效时不会触发这次切换。最近 30 条记录保存在「排查日志」中，热重载后清空。
+- **导出详细日志** 位于「诊断与修复」旁。遇到连接卡住、重试或工具未返回时，请在热重载前点击。桌面版将 `dsh-gpt-yulia-logs-*.json` 保存到「下载」文件夹，网页版使用浏览器下载。文件包含版本、连接快照、耗时、错误码和最近 256 条桥接事件。插件接口无响应时会单独保存最近的界面请求记录，并在面板中提示。日志仅保存在本机，排除聊天正文、工具参数与结果、账号、密钥和节点地址。
 - 展开 **代理与节点优先级** 可以更改模式、选择首响应超时、同步本机 Clash 节点、批量测速或点单个节点的延迟测速。拖动或使用 ↑、↓、顶 调整重试顺序，取消勾选跳过该节点。点击「切换」后以独享内核确认的节点为准。借用后台 Clash 时不提供全局节点切换。
 - 展开 **模型列表** 查看模型 ID、思考档位和默认档位。展开 **连接与安全详情** 查看实际线路、会话、等待工具、上下文与用量。
 

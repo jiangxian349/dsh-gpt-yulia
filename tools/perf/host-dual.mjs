@@ -127,11 +127,12 @@ async function dispose(key) {
   check()
 }
 function check() {
-  for (const name of ['status', 'network'])
+  for (const name of ['status', 'network', 'logs'])
     assert.equal(registry.has('/api/dsh-gpt-yulia/' + name), live.has('g'), name)
   for (const url of [
     '/api/agy-subscription/status',
     '/api/agy-doctor/status',
+    '/api/agy-doctor/logs',
     '/api/agy-doctor/check',
     '/api/agy-doctor/providers',
   ])
@@ -206,6 +207,26 @@ async function toolsInParallel(sessionId) {
   }
   await Promise.all([complete('g', g), complete('a', a)])
 }
+async function checkLogs(k, pending = false) {
+  const route = registry.get(k === 'g' ? '/api/dsh-gpt-yulia/logs' : '/api/agy-doctor/logs')
+  const response = await route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  }))
+  const data = await response.json()
+  assert.ok(data.ok && response.headers.get('cache-control') === 'no-store')
+  const { report } = data
+  const manifest = JSON.parse(readFileSync(join(k === 'g' ? gpt : acp, 'package.json'), 'utf8'))
+  assert.equal(report.version, manifest.version)
+  assert.equal(report.engine, engine === 'js' ? 'js' : 'rust')
+  assert.equal(report.plugin, k === 'g' ? 'dsh-gpt-yulia' : 'dsh-acp-yulia')
+  const state = k === 'g' ? report.bridge : report.bridges[0]
+  const events = k === 'g' ? report.events : state.events
+  assert.equal(state.pendingTools, pending ? 1 : 0)
+  assert.ok(events.some(event => event.event === 'tool.handoff'))
+  assert.ok(events.some(event => event.event === 'tool.results'))
+  assert.ok(events.some(event => event.event === 'turn.complete'))
+  assert.doesNotMatch(JSON.stringify(data), /KW_TOOL|dual-tools-|same-id-|parked-|PENDING-RESULT|mock answer|echo-[ag]-/)
+}
 async function checkAliases() {
   const aliases = registry.get('/api/agy-doctor/providers')
   const response = await aliases.fetch(
@@ -223,6 +244,7 @@ async function hotWhileWaiting(k, other, sessionId) {
   assert.equal(result.finish.kind, 'tool-calls')
   const call = result.blocks().find((b) => b.type === 'tool-call')
   assert.equal(call.name, 'echo')
+  await checkLogs(k, true)
   const text = 'PENDING-RESULT-' + k + '-' + sessionId
   await dispose(other)
   const response = await turn(
@@ -265,6 +287,8 @@ try {
     await Promise.all(order.map((k) => simple(k, 'same-id-' + i)))
     console.log('PASS simultaneous replies with identical DSH session id')
     await toolsInParallel('dual-tools-' + i)
+    await Promise.all(order.map(k => checkLogs(k)))
+    console.log('PASS exports contain tool handoffs and results without session ids or payloads')
     console.log('PASS simultaneous echoed tool replies are isolated by provider')
     await hotWhileWaiting(order[1], order[0], 'parked-' + i)
     await dispose(order[0])

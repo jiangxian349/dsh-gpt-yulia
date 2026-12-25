@@ -63,6 +63,7 @@ CSV 输出两版中位数、变化率、耗时比、P95 和最小最大值。P95
 ```powershell
 npm test
 node tools/perf/panel.mjs . "$run/after" verify
+node tools/perf/panel.mjs . "$run/after" logs
 node tools/perf/panel.mjs . "$run/after" flows
 $env:DSH_GPT_OFFLINE_ROUNDS = '250'
 npm run test:soak:offline

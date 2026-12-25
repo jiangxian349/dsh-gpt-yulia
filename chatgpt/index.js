@@ -2,6 +2,7 @@ import { settings, launchSpec } from './deployment.js'
 import { ProxyManager } from './proxy/manager.js'
 import { AppServer, cancellable, describe, failure } from './rpc.js'
 import { engine } from './native.js'
+import { BridgeLog, logRoute } from './diagnostics.js'
 import { completedOperations, extractSessionSystemPrompt, imageTarget, isInjectedUserMessage, matchesHistory, operationKey, sessionSignature, toolCatalog, trailingBatch } from './history.js'
 import { MAX_WINDOW, compactionHint, contextLimits, estimateText, historyWindow, hostEstimate, modelWindows, usableWindow, validWindow } from './context.js'
 import { Conversation } from './conversation.js'
@@ -77,6 +78,7 @@ export class Runtime {
   accountEpoch = 0
   workspace = new AbortController()
   history = []
+  events = new BridgeLog()
   stats = { completed: 0, failed: 0, cancelled: 0, recoveries: 0, toolSteps: 0, tokens: 0 }
   windows = new Map()
   windowHints = new Map()
@@ -110,6 +112,8 @@ export class Runtime {
 
   invalidateAccount(error) {
     this.accountEpoch++
+    this.events = new BridgeLog()
+    this.events.note('account.changed', { code: error?.code })
     this.cancelStatus()
     for (const waiter of this.waiting) waiter.finish(error)
     for (const key of this.sessions.keys()) this.drop(key, error)
@@ -160,6 +164,8 @@ export class Runtime {
   }
 
   async open() {
+    const events = this.events
+    events.note('codex.start')
     const spec = await this.launch(this.config, this.proxy)
     if (this.stopped) {
       spec.cleanup?.()
@@ -167,6 +173,7 @@ export class Runtime {
     }
     this.modelCache = spec.modelCache
     const rpc = this.rpc = new AppServer(spec, (event, size) => this.rpc === rpc && this.event(event, size), (error, eof) => {
+      events.note('codex.closed', { eof, pending: rpc.pending.size, code: error?.code })
       if (this.rpc === rpc) {
         this.authenticated = false
         this.expires = 0
@@ -186,6 +193,7 @@ export class Runtime {
     })
     try {
       await rpc.initialize()
+      events.note('codex.ready')
       return rpc
     } catch (error) {
       rpc.close(error)
@@ -198,7 +206,11 @@ export class Runtime {
     if (this.stopped) throw failure('ABORTED', '插件已卸载')
     if (this.opening) return this.opening
     if (this.rpc && !this.rpc.closed) return this.rpc
-    this.opening = this.open().finally(() => { this.opening = null })
+    const events = this.events
+    this.opening = this.open().catch(error => {
+      events.note('codex.startFailed', { code: describe(error).code })
+      throw error
+    }).finally(() => { this.opening = null })
     return this.opening
   }
 
@@ -241,6 +253,7 @@ export class Runtime {
       }
       if (!this.authenticated && this.report?.loginRejected) this.report = undefined
       this.authenticated = true
+      this.events.note('login.ready')
       return planType(account.planType)
     }).catch(error => {
       if (!signal?.aborted && !rpc.closed) this.checkCredentials(error, epoch)
@@ -301,6 +314,7 @@ export class Runtime {
     signal.throwIfAborted()
     this.windowHints = hints
     this.catalog = catalog
+    this.events.note('models.loaded', { count: catalog.size })
     this.expires = Date.now() + MODEL_TTL
     return catalog
   }
@@ -376,7 +390,18 @@ export class Runtime {
     if (!force && !this.checking && this.authenticated && this.statusCache?.expires > Date.now()) {
       return this.withDiagnostics(this.statusCache.data)
     }
-    return this.shared('checking', () => this.checkWithRecovery(force))
+    return this.shared('checking', async () => {
+      const events = this.events, start = Date.now()
+      events.note('status.read')
+      try {
+        const result = await this.checkWithRecovery(force)
+        events.note('status.ready', { elapsedMs: Date.now() - start, count: result.windows?.length, code: result.quotaError })
+        return result
+      } catch (error) {
+        this.events.note('status.error', { elapsedMs: Date.now() - start, code: describe(error).code })
+        throw error
+      }
+    })
   }
 
   // Called only when access changed, the runtime stopped or the network
@@ -419,6 +444,7 @@ export class Runtime {
         // route. A new request must not wait behind it after failover.
         this.rpc?.close(failure('ABORTED', '正在重新连接备用节点。'))
         this.statusCache = null
+        this.events.note('network.failover', { switched: true, code })
         this.log(false, '账号连接超时或中断，已切换至 ' + this.proxy.routeInfo().activeNode)
       } finally { this.switching = null }
       this.assertAccount(epoch)
@@ -621,6 +647,7 @@ export class Runtime {
     const { messages, signature, budget } = request
     let session = this.sessions.get(key)
     const extension = session?.extension(messages, signature, PROVIDER)
+    state.trace.step('thread.prepare', { reused: !!extension, budget })
     let replayed
     if (!extension) {
       this.drop(key)
@@ -644,7 +671,10 @@ export class Runtime {
     const kind = yield* session.step(messages, extension?.delta ?? messages, this.ctx.get?.('attachments'), reasoningEffort, signal, {
       stamp: extension?.stamp,
       purpose, budget, replayed, hostTokens: request.hostTokens, firstTimeout: purpose === 'compaction' ? Math.max(first, 90_000) : first,
-      onOutput: () => { state.emitted = true },
+      onOutput: () => {
+        if (!state.emitted) state.trace.step('turn.firstOutput')
+        state.emitted = true
+      },
       onUsage: (usage, turnTokens) => {
         if (this.rpc === rpc) this.lastUsage = { model, ...usage, turnTokens }
         this.stats.tokens += usage.totalTokens
@@ -664,6 +694,7 @@ export class Runtime {
   }
 
   async *stream(options, preparedWindow) {
+    const trace = this.events.turn(options)
     const { signal, sessionId, model, purpose = 'main', reasoningEffort } = options
     const key = sessionId ? JSON.stringify([sessionId, purpose]) : Symbol()
     let retain = false
@@ -677,6 +708,7 @@ export class Runtime {
       const { system, restMessages: messages } = extractSessionSystemPrompt(options.system, options.messages)
       const tools = options.tools ?? []
       const batch = trailingBatch(messages)
+      if (batch.results.length) trace.step('tool.results', { count: batch.results.length })
       const current = this.sessions.get(key)
       const pending = current?.calls
       // A result belongs to the original thread even when DSH prepared a
@@ -709,7 +741,7 @@ export class Runtime {
           throw failure('INVALID_REQUEST', '工具调用或结果缺失、重复，或调用 ID、名称、参数不匹配，已停止续接。')
         }
       }
-      const state = { emitted: false, epoch }
+      const state = { emitted: false, epoch, trace }
       const hostTokens = hostEstimate(this.ctx.get?.('tokenMeter'), system, messages, tools)
       const request = { messages, system, signature, tools, budget, advertised, override, window, hostTokens }
       const afterTool = Boolean(pending?.size || batch.results.length || batch.calls.length)
@@ -731,6 +763,7 @@ export class Runtime {
             !['TIMEOUT', 'TRANSPORT'].includes(code) || error.code === 'ENOENT') throw error
           this.drop(key)
           this.stats.recoveries++
+          trace.step('turn.recovery', { code, attempt: attempt + 1 })
           recovery = this.lastRecovery = { at: Date.now(), code, action: '重建独立会话，重试一次' }
           this.statusCache = null
           if (this.locks.size === 1 && ![...this.sessions.values()].some(s => s.calls.size)) {
@@ -741,6 +774,7 @@ export class Runtime {
           // The host dispatches agent/request-error. Repair the transport,
           // then return the original failure instead of multiplying retries.
           if (typeof this.ctx.get?.('llm')?.providerRetryPolicy === 'function') {
+            trace.step('turn.retryByHost', { code })
             recovery.action = '已处理连接故障，重试由 DSH 决定'
             throw error
           }
@@ -749,11 +783,13 @@ export class Runtime {
       retain = Boolean(sessionId && (purpose === 'main' || kind === 'tool-calls'))
       if (kind === 'tool-calls') this.stats.toolSteps++
       else this.stats.completed++
+      trace.finish(kind)
       const { codexWindow } = state
       const response = { codexWindow, ...(override ? { codexWindowOverride: override } : {}) }
       yield { type: 'finish', reason: { kind }, ...(codexWindow ? { replayState: { response } } : {}) }
     } catch (error) {
       const problem = describe(signal?.aborted ? failure('ABORTED', '请求已取消') : error)
+      trace.finish(problem.code === 'ABORTED' ? 'aborted' : 'error', problem.code)
       if (epoch === this.accountEpoch) {
         if (problem.code === 'ABORTED') this.stats.cancelled++
         else {
@@ -764,6 +800,7 @@ export class Runtime {
       }
       yield { type: 'finish', reason: { kind: problem.code === 'ABORTED' ? 'aborted' : 'error', failure: problem } }
     } finally {
+      trace.finish(signal?.aborted ? 'aborted' : 'closed')
       if (acquired) {
         if (!retain || this.sessions.get(key)?.eof) this.drop(key)
         this.locks.delete(key)
@@ -781,7 +818,9 @@ export class Runtime {
         this.switching = this.proxy.failover(() => !this.stopped && !signal?.aborted && this.locks.size === 1 &&
           this.lastRecovery === recovery && ![...this.sessions.values()].some(s => s.calls.size))
         try {
-          if (await this.switching.catch(() => false)) recovery.action = '已切换独享节点，重试一次'
+          const switched = await this.switching.catch(() => false)
+          this.events.note('network.failover', { switched, code: recovery.code })
+          if (switched) recovery.action = '已切换独享节点，重试一次'
         } finally {
           this.switching = null
           this.statusCache = null
@@ -872,6 +911,7 @@ export function apply(ctx) {
   ctx.effect(() => {
     const runtime = new Runtime(ctx)
     const unregister = ctx.llm.registerAdapter([PROVIDER], createAdapter(runtime))
+    const removeLogs = ctx.connection?.fetch?.register(logRoute(runtime))
     const removeNetwork = ctx.connection?.fetch?.register({
       path: '/api/dsh-gpt-yulia/network', methods: ['POST'], requestBody: 'buffered',
       async fetch(request) {
@@ -902,7 +942,7 @@ export function apply(ctx) {
     })
     return async () => {
       unregister()
-      await Promise.all([remove?.(), removeNetwork?.(), runtime.close()])
+      await Promise.all([remove?.(), removeNetwork?.(), removeLogs?.(), runtime.close()])
     }
   })
 }

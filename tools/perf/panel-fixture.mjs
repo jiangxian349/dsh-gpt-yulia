@@ -60,7 +60,7 @@ export function fixture({count, scene, fixed}) {
     ],
   }
   const log=[]
-  window.fetch=async (url,options)=>{
+  const mock=async (url,options)=>{
     const req=JSON.parse(options.body), action=req.action || 'status'
     log.push(action)
     const ok=value=>Response.json(value)
@@ -89,6 +89,7 @@ export function fixture({count, scene, fixed}) {
     return ok({...snapshot(),notice,nodes,systemProxy:false,nodePriority:priority,
       autoRepair:enabled,autoFailover:true,firstTimeout:45000,status:checked})
   }
+  window.fetch=(...args)=>(window.bench.interceptor||mock)(...args)
   const $=q=>el.querySelector(q)
   const button=label=>[...el.querySelectorAll('button')].find(n=>n.textContent===label)
   const toggle=id=>$('[data-collapsible="'+id+'"] button[aria-expanded]')
@@ -156,6 +157,6 @@ export function fixture({count, scene, fixed}) {
     }
     return {searchMs,modelMs}
   }
-  window.bench={mount,exercise,expand,after,log,button,search,toggle,waitFor,
+  window.bench={mount,exercise,expand,after,log,button,search,toggle,waitFor,mock,
     unmount(){dom.flushSync(()=>root.unmount());cleanup?.();if(listeners.size)throw Error('store subscription leak')}}
 }

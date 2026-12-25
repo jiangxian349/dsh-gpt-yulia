@@ -7,7 +7,7 @@ import { fixture, shell } from './panel-fixture.mjs'
 import { verifyPanels } from './panel-checks.mjs'
 
 const [source,dest,action='all',samples='9'] = process.argv.slice(2)
-if (!source || !dest) throw Error('node tools/perf/panel.mjs <source> <output> [screens|bench|verify|flows|all] [trials]')
+if (!source || !dest) throw Error('node tools/perf/panel.mjs <source> <output> [logs|screens|bench|verify|flows|all] [trials]')
 const dir = resolve(dest)
 mkdirSync(dir,{recursive:true})
 const require = createRequire(resolve(process.env.PERF_DEPS || 'dist/perf-20261225/deps','package.json'))
@@ -131,6 +131,7 @@ async function bench(count){
   })
 }
 try{
+  if(action==='logs') await (await import('./panel-logs.mjs')).verifyLogs(withPanel, dir)
   if(action==='paired'){
     // Same browser, new isolated context per observation, alternating order.
     const after = resolve(process.argv[6])

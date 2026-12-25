@@ -139,6 +139,7 @@ async function diagnose(runtime, repair) {
       failed.map(layer => layer.label).join('、') + '需要检查，请展开诊断详情。',
   }
   runtime.report = report
+  runtime.events?.note('diagnosis.complete', { ok: report.ok, code, elapsedMs: elapsed, repaired: repair && report.ok })
   runtime.log(report.ok, report.summary)
   return status
 }
@@ -215,6 +216,20 @@ async function change(runtime, request) {
 }
 
 export async function networkControl(runtime, request) {
+  const { action } = request
+  if (action === 'read') return control(runtime, request)
+  const start = Date.now()
+  try {
+    const result = await control(runtime, request)
+    runtime.events?.note('settings.complete', { action, elapsedMs: Date.now() - start })
+    return result
+  } catch (error) {
+    runtime.events?.note('settings.error', { action, elapsedMs: Date.now() - start, code: describe(error).code })
+    throw error
+  }
+}
+
+async function control(runtime, request) {
   const { action } = request
   let notice = ''
   let status
