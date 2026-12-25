@@ -1379,6 +1379,7 @@ window.__ModuleLoader__.load({
       return h('div', null,
         h(Line, { label: '通路' }, '本机 Codex app-server · ' +
           (runtime?.connected == null ? '待确认' : runtime.connected ? '已连接' : '未连接')),
+        runtime?.engine && h(Line, { label: '插件内核' }, runtime.engine === 'rust' ? 'Rust · Node-API' : 'JavaScript · 兼容模式'),
         h(Line, { label: '指令' }, '使用 DSH 系统指令，隔离 Codex 个人指令和内置工具'),
         h(Line, { label: '工具' }, '由 DSH 审批、执行并回传结果'),
         h(Line, { label: '上下文' }, 'DSH 管理历史和压缩。输出上限用于估算预算，Codex 接口无法强制指定输出上限或温度。'),

@@ -1,4 +1,5 @@
 import { failure } from './rpc.js'
+import { native } from './native.js'
 
 // DSH supplies the compaction prompt and owns the checkpoint format. Buffer
 // only to keep a failed or incomplete turn out of its durable history.
@@ -62,7 +63,15 @@ function checkStructured(text) {
 }
 
 export function validatedSummary(completed) {
-  const items = Array.from(completed).filter(item => item.phase !== 'commentary')
+  const all = Array.from(completed)
+  if (native) {
+    if (all.length === 1 && (all[0].phase == null || all[0].phase === 'final_answer') &&
+        typeof all[0].text === 'string' && native.gptValidSummary(all[0].text)) return all[0].text.trim()
+    const result = native.gptSummary(JSON.stringify(all.map(({ phase, text }) => ({ phase, text }))))
+    if (result?.code) throw failure(result.code, result.text)
+    if (result) return result.text
+  }
+  const items = all.filter(item => item.phase !== 'commentary')
   if (!items.length || items.at(-1).phase === 'partial_answer') reject('未收到最终摘要。')
   // Check every part before publishing even the first byte of the checkpoint.
   return items.map(item => {

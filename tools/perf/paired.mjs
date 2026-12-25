@@ -7,10 +7,12 @@ import { cpus, release } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const [a, b, out, cold = '21', loops = '11'] = process.argv.slice(2)
-if (!a || !b || !out) throw Error('node tools/perf/paired.mjs <before> <after> <out> [cold count] [trial count]')
+const [a, b, out, cold = '21', loops = '11', frameSource, memory = '0'] = process.argv.slice(2)
+if (!a || !b || !out) throw Error('node tools/perf/paired.mjs <before> <after> <out> [cold count] [trial count] [after source for private frame tests] [GC pairs]')
 for (const n of [cold, loops]) assert.ok(Number.isSafeInteger(+n) && +n > 0)
 const source = { before: resolve(a), after: resolve(b) }
+assert.ok(Number.isSafeInteger(+memory) && +memory >= 0)
+const frameTrees = {before: source.before, after: frameSource ? resolve(frameSource) : source.after}
 const dir = resolve(out)
 const run = (file, ...args) => {
   const task = spawnSync(process.execPath, ['--expose-gc', fileURLToPath(new URL(file, import.meta.url)), ...args], {
@@ -21,16 +23,16 @@ const run = (file, ...args) => {
 }
 const info = { date: new Date(), node: process.version, cpu: cpus()[0].model, os: release() }
 const results = {}
-const order = { cold: [], workload: [], frames: [] }
+const order = { cold: [], workload: [], frames: [], memory: [] }
 for (const [label, path] of Object.entries(source)) {
   mkdirSync(join(dir, label), { recursive: true })
   results[label] = {
-    adapter: { ...info, source: path, cold: [], workload: [] },
-    frames: { ...info, source: path, paced: [], bursts: [], idle: [] },
+    adapter: { ...info, source: path, cold: [], workload: [], memory: [] },
+    frames: { ...info, source: frameTrees[label], paced: [], bursts: [], idle: [] },
   }
 }
 for (const task of Object.keys(order)) {
-  const trials = task === 'cold' ? Number(cold) : Number(loops)
+  const trials = task === 'cold' ? Number(cold) : task === 'memory' ? Number(memory) : Number(loops)
   for (let i = 0; i < trials; i++) {
     const pair = i % 2 === 0 ? ['before', 'after'] : ['after', 'before']
     order[task].push(pair)
@@ -38,7 +40,7 @@ for (const task of Object.keys(order)) {
       const data = results[label]
       if (task === 'frames') {
         const path = join(dir, 'frame-trials', label + '-' + i)
-        run('frames.mjs', source[label], path, '1')
+        run('frames.mjs', frameTrees[label], path, '1')
         const sample = JSON.parse(readFileSync(join(path, 'frames.json'), 'utf8'))
         for (const key of ['paced', 'bursts', 'idle']) data.frames[key].push(sample[key][0])
       } else {

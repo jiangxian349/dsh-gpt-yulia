@@ -47,7 +47,7 @@ export function fixture({count, scene, fixed}) {
     return {
       ok:true,mode:'clash_isolated',accountEpoch:1,sampledAt:stamp+(++call),
       route:{actual:'插件独享节点',activeNode,fallbackUsed:false,core:{version:'v1.19.35',port:54871}},
-      runtime:{connected:true,active:0,waiting:0,pendingTools:0,threads:1,stats:{completed:3,failed:0,tokens:3120}},
+      runtime:{engine:scene==='compat'?'js':'rust',connected:true,active:0,waiting:0,pendingTools:0,threads:1,stats:{completed:3,failed:0,tokens:3120}},
       contextSettings:{contextWindow,mode:contextWindow?'manual':'auto',catalogMaximum:828400,byModel,...byModel[modelDetails[0].id]},
       report:lastReport,history:lastReport?[lastReport]:[],
     }

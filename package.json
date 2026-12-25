@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-yulia",
-  "version": "1.4.0",
+  "version": "2.0.0-rc.1",
   "license": "MIT",
   "type": "module",
   "description": "ChatGPT models in DeepSeek Harness via the official Codex app server, with DSH tools, streaming, images and subscription usage.",
@@ -14,6 +14,7 @@
     "./icon": "./chatgpt/icon.svg"
   },
   "files": [
+    "RUST.md",
     "chatgpt/*.js",
     "chatgpt/proxy",
     "chatgpt/cordis.patch.yml",
@@ -21,7 +22,8 @@
     "chatgpt/icon.svg",
     "dsh-gpt-yulia.local.example.json",
     "README.en.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "chatgpt/native"
   ],
   "dsh": {
     "bundle": {
@@ -47,6 +49,9 @@
     "test:soak:offline": "npm run test:soak:offline --prefix chatgpt",
     "test:mihomo:local": "npm run test:mihomo:local --prefix chatgpt",
     "test:dsh": "npm run test:dsh --prefix chatgpt",
-    "test:dsh:offline": "npm run test:dsh:offline --prefix chatgpt"
+    "test:dsh:offline": "npm run test:dsh:offline --prefix chatgpt",
+    "pack:rust": "node tools/bundle/package.mjs",
+    "build:rust": "node tools/build-native.mjs",
+    "test:rust": "cargo test --manifest-path native/Cargo.toml --locked"
   }
 }

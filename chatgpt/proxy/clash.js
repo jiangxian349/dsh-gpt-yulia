@@ -1,3 +1,4 @@
+import { mainProxyData, mainProxyOptions, proxyDelay, requestController } from './native-sidecar.js'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -10,55 +11,8 @@ const PREFERRED_GROUP_PATTERN = /^(?:proxy|proxies|节点选择|🚀\s*节点选
 const OWN_SIDECAR_PIPE_PATTERN = /^dsh-(?:agy|gpt)-mihomo-/i
 
 /** Perform an HTTP request over either a Windows named pipe / Unix socket or TCP host:port. */
-export function mihomoRequest(conn, reqPath, { method = 'GET', body = undefined, timeoutMs = 5000, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    const headers = {}
-    let payload
-    if (body !== undefined) {
-      payload = typeof body === 'string' ? body : JSON.stringify(body)
-      headers['content-type'] = 'application/json'
-      headers['content-length'] = Buffer.byteLength(payload)
-    }
-    if (conn.secret) headers.authorization = `Bearer ${conn.secret}`
-
-    const options = conn.transport === 'pipe'
-      ? { socketPath: conn.target, path: reqPath, method, headers }
-      : { hostname: conn.hostname, port: conn.port, path: reqPath, method, headers }
-
-    if (signal) options.signal = signal
-    let settled = false, deadline
-    const finish = (err, value) => {
-      if (settled) return
-      settled = true
-      clearTimeout(deadline)
-      if (err) reject(err)
-      else resolve(value)
-    }
-
-    const incomplete = () => finish(new Error('Mihomo 控制器响应中断。'))
-    const req = builtin('node:http').request(options, (res) => {
-      const chunks = []
-      res.once('error', finish)
-      res.once('aborted', incomplete)
-      res.once('close', () => { if (!res.complete) incomplete() })
-      res.on('data', (chunk) => chunks.push(chunk))
-      res.on('end', () => {
-        if (!res.complete) return incomplete()
-        const text = Buffer.concat(chunks).toString('utf8')
-        let json
-        try { json = text ? JSON.parse(text) : undefined } catch { json = undefined }
-        finish(null, { status: res.statusCode ?? 0, text, json })
-      })
-    })
-    // An inactivity timeout alone misses both a truncated body and slow trickles.
-    deadline = setTimeout(() => {
-      finish(new Error('Mihomo 控制器请求超时。'))
-      req.destroy()
-    }, timeoutMs)
-    req.on('error', (err) => finish(err))
-    if (payload !== undefined) req.write(payload)
-    req.end()
-  })
+export function mihomoRequest(conn, reqPath, options = {}) {
+  return requestController(builtin('node:http'), conn, reqPath, options)
 }
 
 function parseHttpController(urlString, secret = '') {
@@ -292,13 +246,15 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
   try {
     const [cfgRes, proxiesRes] = await Promise.all([
       mihomoRequest(conn, '/configs', { timeoutMs: 3000 }),
-      mihomoRequest(conn, '/proxies', { timeoutMs: 3000 }),
+      mihomoRequest(conn, '/proxies', mainProxyOptions()),
     ])
-    if (cfgRes.status !== 200 || !cfgRes.json || proxiesRes.status !== 200 || !proxiesRes.json?.proxies) {
+    const data = proxiesRes.status === 200 ? mainProxyData(proxiesRes) : null
+    const proxiesMap = data?.proxiesMap
+    if (cfgRes.status !== 200 || !cfgRes.json || typeof cfgRes.json !== 'object' || Array.isArray(cfgRes.json) ||
+        !proxiesMap || typeof proxiesMap !== 'object' || Array.isArray(proxiesMap)) {
       throw new Error('无法确认 Clash 控制器状态。')
     }
     const cfg = cfgRes.json
-    const proxiesMap = proxiesRes.json.proxies
     const port = key => {
       const n = Number(cfg[key])
       return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 0
@@ -306,7 +262,7 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
     const httpPort = port('mixed-port') || port('port')
     const mixedPort = httpPort || port('socks-port')
     const mode = String(cfg.mode || '').toLowerCase()
-    const groups = Object.values(proxiesMap)
+    const groups = (data.groupEntries ?? Object.values(proxiesMap))
       .filter((entry) => entry && Array.isArray(entry.all) && entry.all.length > 0)
       .map((entry) => ({
         name: String(entry.name),
@@ -336,10 +292,7 @@ export async function getClashState(clashCfg = {}, { controller } = {}) {
 
     const nodes = (chosenGroup?.all ?? []).map((name) => {
       const info = proxiesMap[name] ?? {}
-      const last = Array.isArray(info.history) && info.history.length > 0
-        ? info.history[info.history.length - 1]
-        : undefined
-      const delay = typeof last?.delay === 'number' ? last.delay : 0
+      const delay = proxyDelay(info)
       return {
         name,
         type: String(info.type || 'Unknown'),

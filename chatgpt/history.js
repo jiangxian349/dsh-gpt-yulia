@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
+import { types } from 'node:util'
 import { failure } from './rpc.js'
+import { native } from './native.js'
 
 const hashText = text => createHash('sha256').update(text).digest('hex')
 
@@ -27,6 +29,18 @@ export function extractSessionSystemPrompt(optionsSystem = '', messages = []) {
   if (opt) parts.push(opt)
   const list = Array.isArray(messages) ? messages : []
   let leadingCount = 0
+  if (native) {
+    while (leadingCount < list.length && list[leadingCount]?.role === 'system') leadingCount++
+    if (!leadingCount) return { system: opt, leadingCount, restMessages: list.slice() }
+    const leading = packHistory(list.slice(0, leadingCount), false)
+    // The N-API UTF-8 conversion would replace a lone surrogate in options.
+    if (opt.isWellFormed?.() !== false) {
+      let system
+      try { system = native.gptPrompt(opt, leading) } catch (e) { throw failure('INVALID_REQUEST', e.message) }
+      if (system != null) return { system, leadingCount, restMessages: list.slice(leadingCount) }
+    }
+    leadingCount = 0
+  }
   while (leadingCount < list.length && list[leadingCount]?.role === 'system') {
     const body = systemTextOf(list[leadingCount])
     if (body) parts.push(body)
@@ -63,6 +77,10 @@ export function isInjectedUserMessage(message) {
   // DSH represents both user input and plugin-generated notices as user-role
   // messages. Only fall back to text conventions for untagged legacy history.
   if (message.source?.kind) return message.source.kind !== 'user'
+  if (native) {
+    const kind = native.gptUserKind(textOf(message))
+    return kind === 3 ? !hasMediaContent(message) : kind !== 0
+  }
   if (isCompactionCheckpointMessage(message)) return true
   const text = textOf(message).trim()
   if (text === '') {
@@ -78,6 +96,196 @@ function hasMediaContent(message) {
 
 export function fingerprint(value) {
   return hashText(JSON.stringify(value))
+}
+
+// Internal signatures are process-local. Preserve the exported SHA-256
+// historyStamp and fingerprint contracts for callers outside Conversation.
+export function sessionSignature(value) {
+  return native ? native.gptSignature(JSON.stringify(value)) : fingerprint(value)
+}
+
+// JSON must never let a host toJSON method, inherited property or accessor
+// change the authority of a message. Tag such objects as opaque (3), keep
+// their serialized stamp, and let the original host projector read them.
+function dataFields(value) {
+  if (!value || typeof value !== 'object' || types.isProxy(value)) return
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return
+  const keys = Object.getOwnPropertyNames(value)
+  for (let i = 0; i < keys.length; i++) {
+    const field = Object.getOwnPropertyDescriptor(value, keys[i])
+    if (!field.enumerable || !('value' in field) || keys[i] === 'toJSON') return
+  }
+  return keys
+}
+
+function frameTag(message) {
+  const keys = dataFields(message)
+  if (!keys || typeof message.role !== 'string' ||
+      (message.toolCallId != null && typeof message.toolCallId !== 'string') ||
+      (message.isError != null && typeof message.isError !== 'boolean')) return 3
+  const source = message.source
+  if (source != null && (!dataFields(source) ||
+      (source.kind != null && typeof source.kind !== 'string') ||
+      (source.callId != null && typeof source.callId !== 'string') ||
+      (source.model != null && typeof source.model !== 'string') ||
+      (source.provider != null && typeof source.provider !== 'string'))) return 3
+  const content = message.content
+  if (!Array.isArray(content) || types.isProxy(content) ||
+      Object.getPrototypeOf(content) !== Array.prototype || content.toJSON) return 3
+  for (let j = 0; j < content.length; j++) {
+    const slot = Object.getOwnPropertyDescriptor(content, j)
+    if (!slot || !('value' in slot)) return 3
+    const block = slot.value
+    const fields = dataFields(block)
+    if (!fields || typeof block.type !== 'string' ||
+        (block.text != null && typeof block.text !== 'string') ||
+        (block.id != null && typeof block.id !== 'string') ||
+        (block.name != null && typeof block.name !== 'string')) return 3
+    if (content.length === 1 && block.type === 'text' && typeof block.text === 'string' && keys[0] === 'role' &&
+        fields.length === 2 && fields[0] === 'type' && fields[1] === 'text') {
+      const role = message.role === 'user' ? 1 : message.role === 'assistant' ? 2 : 0
+      if (keys.length === 2 && keys[1] === 'content') return role
+      if (role && keys.length === 3 && source != null) {
+        if (keys[1] === 'content' && keys[2] === 'source') return 3 + role
+        if (keys[1] === 'source' && keys[2] === 'content') return 5 + role
+      }
+    }
+  }
+  return 0
+}
+
+// A length-prefixed UTF-16 frame skips JSON escaping on the common plain
+// transcript. A frame has a tag, the low/high halves of its code-unit count,
+// then its entire body. Only use the short forms when *every* key and
+// property order matches. Arbitrary metadata or a new block uses full JSON.
+// Never cache object identity or skip a previously observed text field.
+export function packHistory(messages, stamp = true) {
+  let packed = ''
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]
+    const tag = frameTag(message)
+    let body
+    if (tag >= 4) {
+      const source = JSON.stringify(message.source)
+      body = String.fromCharCode(source.length, source.length >>> 16) + source + message.content[0].text
+    } else if (tag === 1 || tag === 2) body = message.content[0].text
+    else if (tag === 3) {
+      // Projection alone must not invoke custom serializers.
+      if (!stamp) return String.fromCharCode(3, 0, 0)
+      // JSON.stringify passes the original array index to a custom toJSON.
+      const item = JSON.stringify({ [i]: message })
+      body = item === '{}' ? 'null' : item.slice(String(i).length + 4, -1)
+    } else body = JSON.stringify(message)
+    packed += String.fromCharCode(tag, body.length, body.length >>> 16) + body
+  }
+  return packed
+}
+
+// Hold no strong message references. Each WeakMap value borrows the same
+// immutable string that is already in its live key. Every exposed scalar
+// and field order is checked on every call, including in-place edits.
+function textRows(messages, count) {
+  const rows = new WeakMap()
+  for (let i = 0; i < count; i++) {
+    const m = messages[i]
+    rows.set(m, { index: i, tag: frameTag(m), text: m.content[0].text })
+  }
+  return rows
+}
+
+function rememberTextHead(prefix, messages, packed) {
+  if (packed.length < 32_768) return
+  let end = 0
+  let count = 0
+  let sourceJson
+  while (end < packed.length) {
+    const tag = packed.charCodeAt(end)
+    if (tag === 0 || tag === 3) return
+    let start = end + 3
+    end += 3 + packed.charCodeAt(end + 1) + packed.charCodeAt(end + 2) * 65536
+    if (tag >= 4) {
+      // Reuse the exact serialization that went into the original digest.
+      // A sparse entry has the same representation as an undefined source.
+      sourceJson ??= new Array(messages.length).fill('null')
+      const length = packed.charCodeAt(start) + packed.charCodeAt(start + 1) * 65536
+      start += 2
+      sourceJson[count] = packed.slice(start, start + length)
+      start += length
+    }
+    const current = messages[count]
+    if (frameTag(current) !== tag) return
+    const text = current.content[0].text
+    if (text.length !== end - start || !packed.startsWith(text, start)) return
+    count++
+  }
+  const proof = new native.GptHistory()
+  proof.snapshot(packed)
+  const sources = sourceJson ? new native.GptHistory() : null
+  if (sources) sources.snapshot('[' + sourceJson.join(',') + ']')
+  prefix.snapshot('')
+  prefix.textHead = { count, proof, sources, rows: textRows(messages, count) }
+}
+
+function unchangedTextHead(head, messages) {
+  if (messages.length < head.count) return false
+  const sources = head.sources && new Array(head.count)
+  for (let i = 0; i < head.count; i++) {
+    const m = messages[i]
+    const old = head.rows.get(m)
+    if (old?.index !== i || frameTag(m) !== old.tag || old.text !== m.content[0].text) {
+      // A host may clone every message at a turn boundary. Validate all
+      // code units against the retained Rust digest before rebinding keys.
+      if (!head.proof.matches(packHistory(messages.slice(0, head.count)))) return false
+      head.rows = textRows(messages, head.count)
+      return true
+    }
+    if (sources) sources[i] = m.source
+  }
+  // Never trust source object identity. Recheck all nested and future fields.
+  return !sources || head.sources.matches(JSON.stringify(sources))
+}
+
+export function snapshotBody(prefix, messages) {
+  if (prefix.textHead) {
+    if (!unchangedTextHead(prefix.textHead, messages)) return
+    return packHistory(messages.slice(prefix.textHead.count))
+  }
+  return prefix.jsonMode ? JSON.stringify(messages).slice(0, -1) : packHistory(messages)
+}
+
+// Dense sequences of small records are faster to encode in a single
+// V8 pass. Use the full JSON prefix in that case, still checking the typed
+// suffix independently. Large plain transcripts keep the UTF-16 short form.
+export function extendSnapshot(session, messages, provider) {
+  const { prefix, windowConfig, length } = session
+  const stamp = snapshotBody(prefix, messages)
+  if (stamp === undefined) return false
+  const suffix = prefix.jsonMode ? packHistory(messages.slice(length), false) : undefined
+  const status = prefix.extend(stamp, provider, windowConfig?.model, suffix)
+  prefix.plainTokens = typeof status === 'number' && status > 0 ? status : 0
+  if (status == null || status === false || status === -1) return status == null ? undefined : false
+  // Separate cutoffs keep a mixed workload from alternating encodings.
+  const dense = session.calls.size && stamp.length < messages.length * 256 ||
+    messages.length >= 8 && (stamp.length < messages.length * 192 || stamp.charCodeAt(0) === 0)
+  const longPlain = stamp.length > messages.length * 512 && frameTag(messages[0]) === 1
+  if (!prefix.textHead && (prefix.jsonMode ? longPlain : dense)) {
+    prefix.jsonMode = !prefix.jsonMode
+    prefix.snapshot(snapshotBody(prefix, messages))
+  }
+  return true
+}
+
+export function matchesHistory(prefix, messages) {
+  if (!prefix) return false
+  if (!native) return prefix?.digest === fingerprint(messages)
+  const stamp = snapshotBody(prefix, messages)
+  return stamp !== undefined && prefix.matches(stamp)
+}
+
+export function recordAnswer(prefix, text, ids) {
+  if (native) prefix.recordAnswer(text, ids)
+  else return fingerprint([text, ids])
 }
 
 // Validate the whole serialized prefix even when the host mutates an existing
@@ -103,8 +311,10 @@ function toolAlias(name, used) {
 
 export function toolCatalog(tools) {
   const names = new Map()
-  const specs = tools.map(tool => {
-    const name = toolAlias(tool.name, names)
+  const aliases = native && tools.length && tools.every(t => typeof t.name === 'string')
+    ? native.gptToolAliases(tools.map(t => t.name)) : undefined
+  const specs = tools.map((tool, i) => {
+    const name = aliases ? aliases[i] : toolAlias(tool.name, names)
     names.set(name, tool.name)
     return {
       type: 'function', name,
@@ -179,7 +389,57 @@ export async function toolResult(message, attachments, signal) {
 // TurnStart accepts user input only. Inject prior messages as typed Responses
 // items, never as labels in a prompt. Do not infer authority from text, tags,
 // attachment names, tool results or the source.kind of a user message.
-export async function turnInput(messages, names, attachments, signal) {
+export async function turnInput(messages, names, attachments, signal, options) {
+  if (native) {
+    signal?.throwIfAborted()
+    const packed = packHistory(messages, Boolean(options?.opening))
+    const aliases = names.size && !(messages.length === 1 && messages[0]?.role === 'user') ? JSON.stringify([...names]) : ''
+    const estimate = options?.estimate === true
+    let projection
+    try {
+      projection = options?.opening
+        ? options.opening.open(packed, aliases, estimate)
+        : native.gptProject(packed, aliases, estimate)
+    } catch (error) {
+      throw failure('INVALID_REQUEST', error.message)
+    }
+    if (projection) {
+      if (options?.opening) rememberTextHead(options.opening, messages, packed)
+      const { itemsJson, inputBlocks, media, tokens } = projection
+      const raw = options?.raw && !media && itemsJson !== '[]'
+      // Only the trusted Rust serializer can supply raw injection frames.
+      // Anything needing an attachment goes through normal JS serialization.
+      const items = raw || itemsJson === '[]' ? [] : JSON.parse(itemsJson)
+      if (media) {
+        for (const item of items) {
+          const parts = item.content ?? item.output
+          if (!Array.isArray(parts)) continue
+          for (let i = 0; i < parts.length; i++) {
+            const part = parts[i]
+            if (part.type !== 'media') continue
+            const block = messages[part.message].content[part.block]
+            const [resolved] = await visibleContent({ content: [block] }, attachments, signal)
+            parts[i] = resolved
+          }
+        }
+      }
+      const input = []
+      for (const index of inputBlocks) {
+        const block = messages.at(-1).content[index]
+        if (block.type === 'text') {
+          input.push({ type: 'text', text: block.text, text_elements: [] })
+        } else {
+          const [part] = await visibleContent({ content: [block] }, attachments, signal)
+          input.push(part.type === 'input_image' ? { type: 'image', url: part.image_url }
+            : { type: 'text', text: part.text, text_elements: [] })
+        }
+      }
+      if (options && !media) return { items, input, itemsJson: raw ? itemsJson : undefined, estimate: estimate ? tokens : undefined }
+      return { items, input }
+    }
+    // JS strings may contain an isolated surrogate which JSON permits but
+    // Rust String cannot represent. Preserve those histories byte-for-byte.
+  }
   const items = []
   const input = []
   const aliases = new Map(Array.from(names, ([wire, local]) => [local, wire]))
@@ -284,12 +544,33 @@ export function completedOperations(messages) {
   return completed
 }
 
-export function operationKey(name, args) {
+function operationInput(args) {
   let input = args
   if (typeof input === 'string') {
     try { input = JSON.parse(input) } catch { /* preserve opaque arguments */ }
   }
-  return fingerprint([name, JSON.stringify(input ?? {}, (_, value) =>
+  return input ?? {}
+}
+
+function signatureFor(name, input, serialized) {
+  if (native && typeof name === 'string' && name.isWellFormed?.() !== false) {
+    const json = serialized ?? JSON.stringify(input)
+    const digest = json && native.gptOperationKey(name, json)
+    if (digest) return digest
+  }
+  return fingerprint([name, JSON.stringify(input, (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value)])
+}
+
+export function operationKey(name, args) {
+  return signatureFor(name, operationInput(args))
+}
+
+// Some server versions already encode tool arguments as JSON. Parse at
+// most once and sign the same normalized value that DSH will receive.
+export function prepareOperation(name, args) {
+  const input = operationInput(args)
+  const serialized = JSON.stringify(input)
+  return { serialized, signature: signatureFor(name, input, serialized) }
 }

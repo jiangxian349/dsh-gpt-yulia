@@ -89,7 +89,7 @@ export function providerRewriter({ sourceDir, isolatedDir, providerDir, copyFile
 
 // GLOBAL lists top-level nodes and groups, not individual provider members.
 // Add a private selector to the isolated copy, keeping the original groups.
-export function addProviderSelector(lines, source) {
+export function addProviderSelector(lines, source, firstIndent) {
   let name = 'DSH-GPT-Providers'
   while (source.includes(name)) name += '-'
   const selector = '{name: ' + name + ', type: select, include-all-providers: true}'
@@ -103,7 +103,7 @@ export function addProviderSelector(lines, source) {
       lines[index] = line.slice(0, bracket + 1) + selector + (/^\s*\]/.test(rest) ? '' : ', ') + rest
     } else {
       const first = lines.slice(index + 1).find(l => l.trim() && !l.trim().startsWith('#'))
-      const indent = /^(\s*)-/.exec(first || '')?.[1] ?? '  '
+      const indent = firstIndent ?? /^(\s*)-/.exec(first || '')?.[1] ?? '  '
       lines.splice(index + 1, 0, indent + '- ' + selector)
     }
   }

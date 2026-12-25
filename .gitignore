@@ -8,3 +8,11 @@ dist/
 *.local.json
 .env
 .DS_Store
+
+/native/target/
+/**/native/*.node
+/**/native/*.node.*
+/**/native/*.sha256
+/**/native/*.sha256.*
+/**/native/.npmignore
+/**/native/.npmignore.*

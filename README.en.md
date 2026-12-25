@@ -1,6 +1,8 @@
 # dsh-gpt-yulia
 
-Select **ChatGPT (Yulia)** in DeepSeek Harness (DSH) to use the models exposed by your local Codex ChatGPT sign-in. The provider ID is `chatgpt-yulia`. You can keep the original plugin enabled.
+> **Local Rust candidate 2.0.0-rc.1**. Use the extracted package root and reload the plugin. Keep the stable install for rollback. Both versions share the same plugin ID. The public download links below refer to stable builds. See [build and verification notes](RUST.md).
+
+Select **ChatGPT (Yulia)** in DeepSeek Harness (DSH) to use the models exposed by your local Codex ChatGPT sign-in. The provider ID is `chatgpt-yulia`. Enable only one copy of `dsh-gpt-yulia`. Other providers may stay enabled.
 
 ## Setup
 

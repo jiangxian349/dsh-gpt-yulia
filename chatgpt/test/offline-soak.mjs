@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { fileURLToPath } from 'node:url'
-import { PROVIDER, Runtime } from '../index.js'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { contextLimits } from '../context.js'
 
+const { PROVIDER, Runtime } = await import(process.env.DSH_GPT_TEST_ENTRY
+  ? pathToFileURL(process.env.DSH_GPT_TEST_ENTRY).href
+  : '../index.js')
 const model = 'gpt-test'
 const runtime = new Runtime({}, { proxy: { mode: 'inherit' }, timeout: 5000 }, async () => ({
   file: process.execPath, args: [fileURLToPath(new URL('./mock-codex.mjs', import.meta.url))],
@@ -49,6 +51,7 @@ try {
     }))
     assert.equal(runtime.sessions.size, histories.length)
     assert.equal(runtime.locks.size + runtime.waiting.size + runtime.creating, 0)
+    assert.equal(runtime.rpc.toolOwners.size, 0)
     for (const session of runtime.sessions.values()) {
       assert.equal(session.operations.size + session.calls.size + session.pendingRpc.size + session.queue.length, 0)
     }
@@ -67,5 +70,5 @@ try {
   console.log('PASS near-budget replay', payload.length, 'bytes, budget', budget, 'tokens. Oversized input rejected without output.')
 } finally {
   await runtime.close()
-  assert.equal(runtime.sessions.size + runtime.threads.size + runtime.rpc.pending.size, 0)
+  assert.equal(runtime.sessions.size + runtime.threads.size + runtime.rpc.pending.size + runtime.rpc.toolOwners.size, 0)
 }

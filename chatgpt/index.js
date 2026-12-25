@@ -1,7 +1,8 @@
 import { settings, launchSpec } from './deployment.js'
 import { ProxyManager } from './proxy/manager.js'
 import { AppServer, cancellable, describe, failure } from './rpc.js'
-import { completedOperations, extractSessionSystemPrompt, fingerprint, imageTarget, isInjectedUserMessage, operationKey, toolCatalog, trailingBatch } from './history.js'
+import { engine } from './native.js'
+import { completedOperations, extractSessionSystemPrompt, imageTarget, isInjectedUserMessage, matchesHistory, operationKey, sessionSignature, toolCatalog, trailingBatch } from './history.js'
 import { MAX_WINDOW, compactionHint, contextLimits, estimateText, historyWindow, hostEstimate, modelWindows, usableWindow, validWindow } from './context.js'
 import { Conversation } from './conversation.js'
 
@@ -103,7 +104,7 @@ export class Runtime {
     const session = this.sessions.get(key)
     if (!session) return
     this.sessions.delete(key)
-    this.threads.delete(session.threadId)
+    if (this.threads.get(session.threadId) === session) this.threads.delete(session.threadId)
     session.close(error)
   }
 
@@ -141,7 +142,7 @@ export class Runtime {
     throw reason
   }
 
-  event(event) {
+  event(event, size) {
     const { method, params } = event
     if (method === 'account/updated') {
       if (params?.reason === 'workspaceRoutingReady') {
@@ -155,7 +156,7 @@ export class Runtime {
       } else this.invalidateAccount(failure('INVALID_CREDENTIAL', 'Codex 登录状态已更改，请刷新模型和额度后重试。'))
     }
     if (method === 'account/rateLimits/updated') this.statusCache = null
-    return this.threads.get(params?.threadId)?.receive(event)
+    return this.threads.get(params?.threadId)?.receive(event, size)
   }
 
   async open() {
@@ -165,12 +166,23 @@ export class Runtime {
       throw failure('ABORTED', '插件已卸载')
     }
     this.modelCache = spec.modelCache
-    const rpc = this.rpc = new AppServer(spec, e => this.event(e), error => {
-      this.authenticated = false
-      this.expires = 0
-      this.statusCache = null
-      for (const waiter of this.waiting) waiter.finish(error)
-      for (const key of this.sessions.keys()) this.drop(key, error)
+    const rpc = this.rpc = new AppServer(spec, (event, size) => this.rpc === rpc && this.event(event, size), (error, eof) => {
+      if (this.rpc === rpc) {
+        this.authenticated = false
+        this.expires = 0
+        this.statusCache = null
+        for (const waiter of this.waiting) waiter.finish(error)
+      }
+      for (const [key, session] of this.sessions) {
+        if (session.rpc !== rpc) continue
+        if (eof && !this.stopped && session.drainOnEof(error, () => {
+          if (this.sessions.get(key) === session) this.drop(key, error)
+        })) {
+          // Keep the reader revocable by logout and shutdown. The next
+          // child can immediately reuse its own instance of this thread ID.
+          if (this.threads.get(session.threadId) === session) this.threads.delete(session.threadId)
+        } else this.drop(key, error)
+      }
     })
     try {
       await rpc.initialize()
@@ -340,6 +352,7 @@ export class Runtime {
     return {
       route: this.proxy.routeInfo(), sampledAt: Date.now(), accountEpoch: this.accountEpoch, contextSettings: this.contextSettings(),
       runtime: {
+        engine,
         connected: Boolean(this.rpc && !this.rpc.closed && !this.opening),
         checking: this.switching ? 'switch' : this.opening ? 'start' : this.readingAccount ? 'account' :
           this.refreshing ? 'models' : this.statusRead ? 'quota' : undefined,
@@ -587,7 +600,7 @@ export class Runtime {
       session.windowConfig.measured = n
       // A prepared handle can outlive a settings edit. Keep its measurement
       // on the original thread without shrinking a newly selected window.
-      if (override === this.limits(model).override) this.windows.set(model, n)
+      if (!rpc.closed && this.rpc === rpc && override === this.limits(model).override) this.windows.set(model, n)
     })
     session.windowConfig = { ...window }
     session.occupied = overhead
@@ -633,14 +646,17 @@ export class Runtime {
       purpose, budget, replayed, hostTokens: request.hostTokens, firstTimeout: purpose === 'compaction' ? Math.max(first, 90_000) : first,
       onOutput: () => { state.emitted = true },
       onUsage: (usage, turnTokens) => {
-        this.lastUsage = { model, ...usage, turnTokens }
+        if (this.rpc === rpc) this.lastUsage = { model, ...usage, turnTokens }
         this.stats.tokens += usage.totalTokens
         this.statusCache = null
       },
     })
+    this.assertAccount(epoch)
+    signal?.throwIfAborted()
+    if (kind === 'tool-calls' && session.closed) throw session.closed
     session.lastUsed = Date.now()
     state.codexWindow = session.windowConfig.measured
-    this.lastContext = {
+    if (this.rpc === rpc) this.lastContext = {
       model, purpose, occupied: session.occupied, budget, measured: state.codexWindow,
       advertised: request.advertised,
     }
@@ -675,9 +691,9 @@ export class Runtime {
       }
       const { input: budget, advertised, override } = this.limits(model, options.maxTokens, messages, window)
       if (purpose === 'main' && !preparedWindow) this.lastModel = model
-      const signature = fingerprint([model, system, tools, reasoningEffort, override])
+      const signature = sessionSignature([model, system, tools, reasoningEffort, override])
       if (pending?.size && !batch.calls.length && !batch.results.length &&
-          current.prefix?.digest === fingerprint(messages.slice(0, current.length)) &&
+          matchesHistory(current.prefix, messages.slice(0, current.length)) &&
           !messages.slice(current.length).some(m => m.role === 'user' && !isInjectedUserMessage(m))) {
         retain = true
         throw failure('INVALID_REQUEST', '上一批工具仍在等待结果，拒绝重复请求。')
@@ -703,6 +719,8 @@ export class Runtime {
           if (this.switching) await cancellable(this.switching.catch(() => {}), signal)
           signal?.throwIfAborted()
           kind = yield* this.attempt(key, options, request, state)
+          this.assertAccount(epoch)
+          signal?.throwIfAborted()
           if (recovery) this.log(true, recovery.code + ' · ' + recovery.action + '，已恢复')
           break
         } catch (error) {
@@ -747,7 +765,7 @@ export class Runtime {
       yield { type: 'finish', reason: { kind: problem.code === 'ABORTED' ? 'aborted' : 'error', failure: problem } }
     } finally {
       if (acquired) {
-        if (!retain) this.drop(key)
+        if (!retain || this.sessions.get(key)?.eof) this.drop(key)
         this.locks.delete(key)
         this.admitWaiting()
       }
@@ -792,8 +810,8 @@ export class Runtime {
     clearInterval(this.sweep)
     const reason = failure('ABORTED', '插件已卸载')
     for (const waiter of this.waiting) waiter.finish(reason)
-    await this.switching?.catch(() => {})
     for (const key of this.sessions.keys()) this.drop(key, reason)
+    await this.switching?.catch(() => {})
     this.rpc?.close(reason)
     await this.opening?.catch(() => {})
     await Promise.all([this.proxy.close(), this.rpc?.waitForDisposal?.()])

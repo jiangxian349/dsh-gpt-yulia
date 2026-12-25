@@ -1,5 +1,9 @@
 import { spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
+import { PENDING_LIMIT, RpcReader, writeRpc } from './transport.js'
+
+// Only requestInjected can populate this field. A consumer inspecting the
+// request still sees the normal typed Responses shape through params.items.
+const prepared = Symbol('thread/inject_items')
 
 export function failure(code, message) {
   return Object.assign(new Error(message), { code })
@@ -67,6 +71,7 @@ export function cancellable(task, signal) {
 
 export class AppServer {
   pending = new Map()
+  toolOwners = new Map()
   lateReplies = new Map()
   nextId = 1
   closed = false
@@ -74,8 +79,9 @@ export class AppServer {
   constructor({ file, args, env, cleanup }, onEvent, onClose) {
     this.onEvent = onEvent
     this.onClose = onClose
-    let child
+    let child, reader
     try {
+      reader = this.reader = new RpcReader('codex', (message, size) => this.receive(message, size))
       child = this.child = spawn(file, args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     } catch (error) {
       cleanup?.()
@@ -86,23 +92,27 @@ export class AppServer {
     }))
     child.on('error', e => this.close(e))
     child.stdin.on('error', e => this.close(e))
-    child.on('exit', () => this.close())
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
-    lines.on('error', e => this.close(e))
-    lines.on('close', () => this.close())
-    lines.on('line', line => {
-      if (this.closed || !line.trim()) return
-      try {
-        this.receive(JSON.parse(line))
-      } catch (error) {
-        this.close(error instanceof SyntaxError ? failure('TRANSPORT', 'Codex 返回了无效的 JSON') : error)
-      }
+    child.stdout.on('error', e => this.close(e))
+    child.stdout.on('data', chunk => {
+      try { reader.push(chunk) } catch (error) { this.close(error) }
+    })
+    child.stdout.once('end', () => {
+      try { reader.end() } catch (error) { return this.close(error) }
+      // Only a cleanly decoded EOF can preserve an already completed turn.
+      // An explicit close, a pipe error or the exit deadline always revokes it.
+      this.close(undefined, true)
+    })
+    child.once('close', () => this.close())
+    child.once('exit', () => {
+      // exit can precede the last stdout read. An inherited pipe may also
+      // never reach EOF, so bound the grace period.
+      if (!this.closed) this.exitTimer = setTimeout(() => this.close(), 1000).unref()
     })
   }
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '1.4.0' },
+      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '2.0.0-rc.1' },
       capabilities: { experimentalApi: true },
     }, 8000)
     this.send({ method: 'initialized' })
@@ -110,13 +120,65 @@ export class AppServer {
 
   send(message) {
     if (this.closed) throw failure('TRANSPORT', 'Codex 连接已关闭')
-    this.child.stdin.write(JSON.stringify(message) + '\n')
+    const raw = message.params?.[prepared]
+    const json = raw === undefined ? JSON.stringify(message) :
+      '{"id":' + message.id + ',"method":"thread/inject_items","params":{"threadId":' +
+      JSON.stringify(message.params.threadId) + ',"items":' + raw + '}}'
+    writeRpc(this.child.stdin, json)
+    // Client requests and server requests have independent ID spaces.
+    if (message.id != null && !message.method) this.toolOwners.delete(message.id)
+  }
+
+  claimTool(session, id, { turnId, callId, tool, namespace }) {
+    // A response contains only its ID. Claim it before turn/start can
+    // suspend this session, without retaining the arguments a second time.
+    const owner = this.toolOwners.get(id)
+    if (owner) {
+      if (owner.session === session && owner.turnId === turnId && owner.callId === callId &&
+          owner.tool === tool && owner.namespace === namespace) return true
+      return this.rejectCollision()
+    }
+    if (this.toolOwners.size >= PENDING_LIMIT) {
+      this.close(failure('INVALID_RESPONSE', 'Codex 同时等待的工具请求过多，已关闭连接。'))
+      return false
+    }
+    this.toolOwners.set(id, { session, turnId, callId, tool, namespace })
+    return true
+  }
+
+  rejectCollision() {
+    this.close(failure('INVALID_RESPONSE', 'Codex 在同一连接上重复分配了待决请求 ID，已停止执行。'))
+    return false
+  }
+
+  releaseTools(session) {
+    if (!this.toolOwners.size) return
+    for (const [id, owner] of this.toolOwners) {
+      if (owner.session !== session) continue
+      // No host result can arrive after a cancellation or terminal. Never
+      // leave an unanswered server request dangling on a shared connection.
+      this.toolOwners.delete(id)
+      try { this.send({ id, result: { success: false, contentItems: [] } }) }
+      catch (error) { this.close(error); return }
+    }
+  }
+
+  requestInjected(threadId, itemsJson, timeout) {
+    // A typed projection produced by Rust, never an untrusted fragment from
+    // a tool. Keep the transport boundary to exactly one line and one method.
+    if (typeof threadId !== 'string' || typeof itemsJson !== 'string' ||
+        itemsJson[0] !== '[' || !itemsJson.endsWith(']') || /[\r\n]/.test(itemsJson)) {
+      return Promise.reject(failure('INVALID_REQUEST', '无法编码历史消息。'))
+    }
+    return this.request('thread/inject_items', {
+      threadId, [prepared]: itemsJson, get items() { return JSON.parse(itemsJson) },
+    }, timeout)
   }
 
   request(method, params = {}, timeout = 25_000, onLateReply) {
     return new Promise((resolve, reject) => {
+      if (this.pending.size >= PENDING_LIMIT) throw failure('TRANSPORT', 'Codex 正在等待的请求过多。')
       const id = this.nextId++
-      this.send({ id, method, params })
       const timer = setTimeout(() => {
         this.pending.delete(id)
         if (onLateReply) {
@@ -128,13 +190,24 @@ export class AppServer {
         reject(error)
       }, timeout)
       this.pending.set(id, { resolve, reject, timer })
+      try { this.send({ id, method, params }) } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error)
+      }
     })
   }
 
-  receive(message) {
+  receive(message, size) {
+    if (this.closed) return
     const { id, method, result, error } = message
     if (method) {
-      if (!this.onEvent(message) && id != null) {
+      const owner = id != null && this.toolOwners.get(id)
+      if (owner && (method !== 'item/tool/call' || message.params?.threadId !== owner.session.threadId)) {
+        return this.rejectCollision()
+      }
+      if (!this.onEvent(message, size) && id != null && !this.closed) {
+        if (this.toolOwners.has(id)) return this.rejectCollision()
         this.send({ id, error: { code: -32601, message: 'Unsupported server request' } })
       }
       return
@@ -164,17 +237,20 @@ export class AppServer {
     } finally { clearTimeout(timer) }
   }
 
-  close(error = failure('TRANSPORT', 'Codex 进程已退出，下次请求将重新连接。')) {
+  close(error = failure('TRANSPORT', 'Codex 进程已退出，下次请求将重新连接。'), eof = false) {
     if (this.closed) return
     this.closed = true
+    clearTimeout(this.exitTimer)
+    this.reader.close()
     for (const call of this.pending.values()) {
       clearTimeout(call.timer)
       call.reject(error)
     }
     this.pending.clear()
     this.lateReplies.clear()
+    this.toolOwners.clear()
     this.child.stdin.end()
     if (this.child.exitCode === null) this.child.kill()
-    this.onClose(error)
+    this.onClose(error, eof)
   }
 }

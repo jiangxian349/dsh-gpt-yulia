@@ -20,7 +20,7 @@ const toolset = Array.from({length: 16}, (_,i) => ({
 }))
 const config = { proxy: {mode:'inherit'}, timeout: 10000, firstTimeout: 10000, autoRepair: false }
 const launch = async () => ({
-  file: process.execPath, args: [join(dir, 'test/mock-codex.mjs')],
+  file: process.execPath, args: [fileURLToPath(new URL('../../chatgpt/test/mock-codex.mjs',import.meta.url))],
   env: {...process.env, MOCK_MODE:'weekly'},
 })
 

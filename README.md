@@ -1,5 +1,7 @@
 # dsh-gpt-yulia
 
+> **Rust 候选版 2.0.0-rc.1**　请先看 [本地安装、回退与验证](RUST.md)。下方的 GitHub 与 npm 下载链接对应已发布稳定版。两版沿用同一插件 ID，请仅启用一份。
+
 在 DeepSeek Harness（DSH）的模型菜单里选择 **ChatGPT (Yulia)**，就能使用本机 Codex 通过 ChatGPT 登录后列出的 GPT 模型。DSH 继续负责工具审批、执行和展示。
 
 [配置示例](dsh-gpt-yulia.local.example.json) · [更新日志](CHANGELOG.md) · [English](README.en.md)

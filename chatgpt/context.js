@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { failure } from './rpc.js'
+import { native } from './native.js'
 
 const DEFAULT_WINDOW = 128_000
 export const MAX_WINDOW = 10_000_000
@@ -14,7 +15,15 @@ export async function modelWindows(file, catalog) {
   const hints = new Map()
   if (!file) return hints
   try {
-    const cache = JSON.parse((await readFile(file, 'utf8')).replace(/^\uFEFF/, ''))
+    const bytes = await readFile(file)
+    const rows = native?.gptModelWindows(bytes)
+    if (rows) {
+      for (const { slug, effective, maximum, percent } of rows) {
+        if (catalog.has(slug)) hints.set(slug, { effective, maximum, percent })
+      }
+      return hints
+    }
+    const cache = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
     if (!Array.isArray(cache?.models)) return hints
     for (const m of cache.models) {
       if (!catalog.has(m?.slug) || !validWindow(m.context_window)) continue
@@ -29,7 +38,13 @@ export async function modelWindows(file, catalog) {
   return hints
 }
 
+const number = n => typeof n === 'number' ? n : 0
+
 export function contextLimits(config, reported, maxTokens, hint) {
+  if (native) {
+    return native.gptContextLimits(config.contextWindowMode === 'manual', number(config.contextWindow),
+      number(reported), number(maxTokens), number(hint?.effective), number(hint?.maximum), number(hint?.percent))
+  }
   const manual = config.contextWindowMode === 'manual' && validWindow(config.contextWindow)
   const requested = manual ? Math.min(config.contextWindow, hint?.maximum ?? MAX_WINDOW) : undefined
   // A manual value is the usable DSH window. Codex applies its own model
@@ -66,6 +81,7 @@ export function compactionHint(config, provider, model) {
 // Approximation only. Count CJK separately from ASCII and never cut bytes out
 // of the transcript to make it fit. The service enforces its own hard limit.
 export function estimateText(value) {
+  if (native && typeof value === 'string') return native.gptEstimateText(value)
   let units = 0
   for (let i = 0; i < value.length; i++) units += value.charCodeAt(i) < 128 ? 1 : 4
   return Math.ceil(units / 3.5)
@@ -90,8 +106,9 @@ function estimateItem(item) {
   return estimateText(item.text ?? parts ?? '')
 }
 
-export function checkBudget(items, budget, used = 0, hostTokens) {
-  const tokens = hostTokens ?? items.reduce((sum, item) => sum + 4 + estimateItem(item), used)
+export function checkBudget(items, budget, used = 0, hostTokens, estimate) {
+  const tokens = hostTokens ?? (estimate == null ? items.reduce((sum, item) => sum + 4 + estimateItem(item), used)
+    : used + estimate)
   if (tokens > budget) {
     throw failure('CONTEXT_WINDOW_EXCEEDED',
       '预计输入约 ' + tokens + ' tokens，超过可用预算 ' + budget + '。已停止请求，未截断原文。请在 DSH 中压缩历史或选择更大窗口的模型。')

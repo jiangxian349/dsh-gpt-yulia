@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Conversation } from '../conversation.js'
+import { Reply } from '../reply.js'
 import { fingerprint, historyStamp } from '../history.js'
 
 test('extended history stamps match fresh serialization and reject in-place edits at every offset', () => {
@@ -75,6 +76,40 @@ test('delayed DSH reads cannot time out an answer already buffered before the de
   assert.deepEqual(result, { reason: 'stop', blocks: [{ type: 'text', text: 'complete' }] })
 })
 
+test('active consumption still enforces a 64 Mi UTF-16 step limit before emitting an oversized delta', async t => {
+  const part = '🌊'.repeat(1 << 19)
+  const frame = { itemId: 'long', delta: part }
+  const method = 'item/agentMessage/delta'
+  const { stream, conversation: session } = scenario(t, send => send(method, frame), 10000)
+  assert.equal((await stream.next()).value.type, 'block-start')
+  for (let i = 0; i < 64; i++) {
+    if (i) session.receive({ method, params: { turnId: 'current', ...frame } }, part.length + 128)
+    const { value } = await stream.next()
+    assert.equal(value.type, 'text-delta')
+    assert.equal(value.text.length, part.length)
+    assert.equal(session.queuedUnits, 0)
+  }
+  session.receive({ method: 'item/reasoning/summaryTextDelta', params: { turnId: 'current', itemId: 'r', delta: 'x' } }, 128)
+  await assert.rejects(stream.next(), { code: 'INVALID_RESPONSE', message: /单次回复超过/ })
+  assert.equal(session.queuedUnits, 0)
+})
+
+test('tool JSON, reasoning, final tails and summary separators share the step limit in both engines', () => {
+  const limit = 64 * 1024 * 1024
+  const reply = new Reply(false)
+  reply.ledger.charge(limit - 8)
+  reply.tool('read', '{}')
+  assert.equal(reply.delta('text', 'a', false), true)
+  assert.equal(reply.seal({ id: 'text', text: 'ab' }), 1)
+  assert.equal(reply.seal({ id: 'text', text: 'ab' }), null)
+  assert.throws(() => reply.tool('read', '{}'), { code: 'INVALID_RESPONSE' })
+  assert.throws(() => reply.delta('r', 'x', true), { code: 'INVALID_RESPONSE' })
+  const summary = new Reply(true)
+  summary.ledger.charge(limit - 4)
+  for (const id of ['a', 'b']) assert.equal(summary.seal({ id, text: 'z' }), 0)
+  assert.throws(() => summary.seal({ id: 'c', text: 'x' }), { code: 'INVALID_RESPONSE' })
+})
+
 test('a late previous compaction in the start acknowledgement batch cannot interrupt the new turn', async t => {
   const { stream } = scenario(t, send => {
     send('thread/compacted', {}, 'previous')
@@ -114,6 +149,33 @@ test('malformed tool notifications and conflicting pending RPC IDs never dispatc
     await assert.rejects(read(stream, c => emitted.push(c)), { code: 'INVALID_RESPONSE' })
     assert.deepEqual(emitted, [])
   }
+})
+
+test('bounded retry storage evicts payloads without redispatching an executed operation', t => {
+  const { conversation: c, replies, send } = scenario(t, () => {})
+  c.active = true
+  c.turnId = 'current'
+  const tool = i => ({callId: 'k' + i, tool: 'read', arguments: {i}})
+  for (let i = 0; i < 260; i++) {
+    send('item/tool/call', tool(i), 'current', i)
+    const operation = c.operations.get('k' + i)
+    c.rememberResult(operation, {success:true, contentItems:[{ type:'inputText', text: i + 'x'.repeat(560000) }]})
+    c.pendingRpc.delete(i)
+    assert.ok(c.resultUnits <= 4 * 1024 * 1024)
+  }
+  assert.equal(c.operations.size, 260)
+  assert.ok(c.retainedResults.size < 8)
+  const queued = c.queue.length
+  send('item/tool/call', tool(0), 'current', 1000)
+  send('item/tool/call', tool(259), 'current', 1001)
+  assert.equal(c.queue.length, queued)
+  assert.equal(replies[0].result.success, false)
+  assert.match(replies[0].result.contentItems[0].text, /already processed/)
+  assert.equal(replies[1].result.success, true)
+  assert.ok(replies[1].result.contentItems[0].text.startsWith('259'))
+  send('item/tool/call', {...tool(0), arguments: {i:-1}}, 'current', 1002)
+  assert.equal(c.closed.code, 'INVALID_REQUEST')
+  assert.equal(c.operations.size + c.retainedResults.size + c.resultUnits, 0)
 })
 
 test('a frame arriving after a genuine idle gap still times out when read from the queue', async t => {
