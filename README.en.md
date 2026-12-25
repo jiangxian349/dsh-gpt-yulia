@@ -9,6 +9,14 @@ Select **ChatGPT (Yulia)** in DeepSeek Harness (DSH) to use the models exposed b
 3. [Download the 1.4.0 ZIP](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v1.4.0/dsh-gpt-yulia-1.4.0.zip) and extract it into a separate folder. In DSH Settings → Plugins, add the absolute path of the folder containing both `package.json` and `chatgpt/`, enable the plugin and hot reload.
 4. Pick a model under ChatGPT (Yulia). The ChatGPT subscription panel refreshes the catalog and quota windows. The badge shows remaining quota for this provider.
 
+For an [npm installation](https://www.npmjs.com/package/dsh-gpt-yulia), use this command in a persistent folder in place of the ZIP in step 3.
+
+```sh
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@1.4.0
+```
+
+Add the absolute path of `dsh-plugins/node_modules/dsh-gpt-yulia` to DSH, enable the plugin and hot reload it. Keep only one installation of this plugin enabled.
+
 The adapter talks to the local Codex app server over stdio. It opens ephemeral threads with tool isolation, empty `baseInstructions`, and only the DSH system prompt in `developerInstructions`. When DSH supplies no instructions, both fields stay empty. Codex's default coding prompt, personal instructions and project AGENTS.md are excluded. DSH system updates enter the transcript as `developer` messages. These are application instructions, subject to platform rules. User content, including text labeled `[system]`, keeps its DSH role.
 
 DSH owns tools, plugin execution, approvals and durable history. Consecutive turns on an unchanged thread send only new items to the app server. After a restart, edit or change of model or tools, the adapter restores the transcript using `thread/inject_items`. It preserves message roles, images, function calls and results with their original DSH IDs. Older clients without typed replay must be updated.

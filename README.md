@@ -11,6 +11,14 @@
 3. [下载 1.4.0 安装包](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v1.4.0/dsh-gpt-yulia-1.4.0.zip) 并解压到独立目录，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
 4. 在模型菜单选择 **ChatGPT (Yulia)** 下的模型和思考强度。打开「设置 → ChatGPT 订阅」可以刷新模型列表和可用额度。
 
+也可用 [npm 安装包](https://www.npmjs.com/package/dsh-gpt-yulia) 替代第 3 步的 ZIP。在准备长期存放插件的目录中运行以下命令。
+
+```sh
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@1.4.0
+```
+
+在 DSH 中添加 `dsh-plugins/node_modules/dsh-gpt-yulia` 的绝对路径，启用并热重载。已通过 ZIP 或 Git 启用同一插件时，只保留一个安装来源。
+
 插件的 provider 为 `chatgpt-yulia`，可与 `dsh-acp-yulia` 共存。模型、思考档位和额度窗口由 Codex 动态报告，实际可用范围取决于当前账号。输入框徽章显示剩余百分比，悬停可看重置时间。未返回额度时仍可尝试对话。
 
 ## ChatGPT 订阅面板
