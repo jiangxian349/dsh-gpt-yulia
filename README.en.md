@@ -4,9 +4,9 @@ Select **ChatGPT (Yulia)** in DeepSeek Harness (DSH) to use the models exposed b
 
 ## Setup
 
-1. Use Node.js 20.12+ and a Codex version that supports `isolatedDynamicTools` and `thread/inject_items`. Version 1.3.1 was tested on Windows with DSH 0.3.0-rc.5 and Codex CLI 0.180.0-alpha.5.1.
+1. Use Node.js 20.12+ and a Codex version that supports `isolatedDynamicTools` and `thread/inject_items`. This release was tested offline on Windows with the DSH runtime and a mock Codex process.
 2. Sign in to ChatGPT in Codex. You can check the session with `codex login status`. API key accounts are rejected.
-3. [Download the 1.3.1 ZIP](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v1.3.1/dsh-gpt-yulia-1.3.1.zip) and extract it into a separate folder. In DSH Settings → Plugins, add the absolute path of the folder containing both `package.json` and `chatgpt/`, enable the plugin and hot reload.
+3. [Download the 1.4.0 ZIP](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v1.4.0/dsh-gpt-yulia-1.4.0.zip) and extract it into a separate folder. In DSH Settings → Plugins, add the absolute path of the folder containing both `package.json` and `chatgpt/`, enable the plugin and hot reload.
 4. Pick a model under ChatGPT (Yulia). The ChatGPT subscription panel refreshes the catalog and quota windows. The badge shows remaining quota for this provider.
 
 The adapter talks to the local Codex app server over stdio. It opens ephemeral threads with tool isolation, empty `baseInstructions`, and only the DSH system prompt in `developerInstructions`. When DSH supplies no instructions, both fields stay empty. Codex's default coding prompt, personal instructions and project AGENTS.md are excluded. DSH system updates enter the transcript as `developer` messages. These are application instructions, subject to platform rules. User content, including text labeled `[system]`, keeps its DSH role.
