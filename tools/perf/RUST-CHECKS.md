@@ -1,4 +1,4 @@
-# GPT 候选包验收
+# GPT 发布包验收
 
 先阅读 [构建与配对复测](../../RUST.md)。额外检查在源码根目录运行，推荐 PowerShell 7、Node.js 24。每次使用新的目标目录，下面的命令不连接模型或日常 DSH。双插件测试使用独立的宿主配置。
 
@@ -19,7 +19,7 @@ if ($LASTEXITCODE) { throw 'ZIP failed verification' }
 
 ## 退出顺序与并发隔离
 
-将 `$baseline` 设为 1.4.0 源码目录。每种模式分别检查正常结束、进程先退出、收到成功帧后再退出、没有终态四种时序。数据由内存管道输入。两份候选包都安装后再运行最后一行，`$acpInstalled` 指向 ACP 安装目录。
+将 `$baseline` 设为 1.4.0 源码目录。每种模式分别检查正常结束、进程先退出、收到成功帧后再退出、没有终态四种时序。数据由内存管道输入。两份发布包都安装后再运行最后一行，`$acpInstalled` 指向 ACP 安装目录。
 
 ```powershell
 node tools/perf/turn-closure.mjs $baseline "$location/before.json" 250

@@ -1,6 +1,6 @@
 # dsh-gpt-yulia
 
-> **Rust 候选版 2.0.0-rc.1**　请先看 [本地安装、回退与验证](RUST.md)。下方的 GitHub 与 npm 下载链接对应已发布稳定版。两版沿用同一插件 ID，请仅启用一份。
+> **Rust 2.0.0**　Windows x64 请使用下方的 npm 包或 Release 安装 ZIP。直接安装 GitHub 源码会使用 JS 兼容模式，可自行编译原生库。请仅启用一个同名插件，切换后热重载。详见[安装与回退](RUST.md)。
 
 在 DeepSeek Harness（DSH）的模型菜单里选择 **ChatGPT (Yulia)**，就能使用本机 Codex 通过 ChatGPT 登录后列出的 GPT 模型。DSH 继续负责工具审批、执行和展示。
 
@@ -10,13 +10,13 @@
 
 1. 准备 DeepSeek Harness 和支持 `isolatedDynamicTools` 与 `thread/inject_items` 的 Codex。本版在 Windows 上使用 DSH 运行库和模拟 Codex 完成离线回归。开发环境使用 Node.js 20.12 以上。
 2. 确保 Codex 已使用 ChatGPT 账号登录。终端里可用 `codex login status` 检查，未登录时运行 `codex login`。插件不接收 API Key，也不需要粘贴 Cookie 或令牌。
-3. [下载 1.4.0 安装包](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v1.4.0/dsh-gpt-yulia-1.4.0.zip) 并解压到独立目录，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
+3. [下载 2.0.0 安装包](https://github.com/jiangxian349/dsh-gpt-yulia/releases/download/v2.0.0/dsh-gpt-yulia-2.0.0.zip) 并解压到独立目录，或运行 `git clone https://github.com/jiangxian349/dsh-gpt-yulia.git`。在 DSH 的「设置 → 插件 → 添加插件」里填入同时包含 `package.json` 和 `chatgpt/` 的**根目录绝对路径**，启用插件并热重载。
 4. 在模型菜单选择 **ChatGPT (Yulia)** 下的模型和思考强度。打开「设置 → ChatGPT 订阅」可以刷新模型列表和可用额度。
 
 也可用 [npm 安装包](https://www.npmjs.com/package/dsh-gpt-yulia) 替代第 3 步的 ZIP。在准备长期存放插件的目录中运行以下命令。
 
 ```sh
-npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@1.4.0
+npm install --prefix ./dsh-plugins --registry=https://registry.npmjs.org/ --save-exact dsh-gpt-yulia@2.0.0
 ```
 
 在 DSH 中添加 `dsh-plugins/node_modules/dsh-gpt-yulia` 的绝对路径，启用并热重载。已通过 ZIP 或 Git 启用同一插件时，只保留一个安装来源。

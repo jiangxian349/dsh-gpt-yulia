@@ -112,7 +112,7 @@ export class AppServer {
 
   async initialize() {
     await this.request('initialize', {
-      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '2.0.0-rc.1' },
+      clientInfo: { name: 'dsh-gpt-yulia', title: 'ChatGPT (Yulia)', version: '2.0.0' },
       capabilities: { experimentalApi: true },
     }, 8000)
     this.send({ method: 'initialized' })
