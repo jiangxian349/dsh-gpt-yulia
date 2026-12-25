@@ -7,7 +7,7 @@ import { fixture, shell } from './panel-fixture.mjs'
 import { verifyPanels } from './panel-checks.mjs'
 
 const [source,dest,action='all',samples='9'] = process.argv.slice(2)
-if (!source || !dest) throw Error('node tools/perf/panel.mjs <source> <output> [screens|bench|all] [trials]')
+if (!source || !dest) throw Error('node tools/perf/panel.mjs <source> <output> [screens|bench|verify|flows|all] [trials]')
 const dir = resolve(dest)
 mkdirSync(dir,{recursive:true})
 const require = createRequire(resolve(process.env.PERF_DEPS || 'dist/perf-20261225/deps','package.json'))
@@ -15,7 +15,7 @@ const {chromium} = require('playwright-core')
 const executablePath = [process.env.CHROME_PATH,'C:/Program Files/Google/Chrome/Application/chrome.exe',
   '/usr/bin/chromium','/usr/bin/google-chrome','/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find(f=>f&&existsSync(f))
 if(!executablePath) throw Error('Set CHROME_PATH to a local Chromium binary')
-const client = readFileSync(resolve(source,'chatgpt/client.js'),'utf8')
+let client = readFileSync(resolve(source,'chatgpt/client.js'),'utf8')
 const files = {
   react:'react/cjs/react.production.js',scheduler:'scheduler/cjs/scheduler.production.js',
   'react-dom':'react-dom/cjs/react-dom.production.js','react-dom/client':'react-dom/cjs/react-dom-client.production.js',
@@ -122,7 +122,31 @@ async function bench(count){
   })
 }
 try{
+  if(action==='paired'){
+    // Same browser, new isolated context per observation, alternating order.
+    const after = resolve(process.argv[6])
+    const code = {before:client,after:readFileSync(resolve(after,'chatgpt/client.js'),'utf8')}
+    const data = {before:raw,after:{...raw,source:after,bytes:Buffer.byteLength(code.after),normal:[],large:[]}}
+    const order = []
+    for(let i=0;i<Number(samples);i++){
+      const pair = i%2 ? ['after','before'] : ['before','after']
+      order.push(pair)
+      for(const n of [12,600]){
+        for(const label of pair){
+          client=code[label]
+          data[label][n===12?'normal':'large'].push(await bench(n))
+        }
+      }
+    }
+    for(const label of Object.keys(data)){
+      const path=join(dir,label)
+      mkdirSync(path,{recursive:true})
+      writeFileSync(join(path,'panel.json'),JSON.stringify({...data[label],order},null,2))
+    }
+    console.log('Paired panel runs per size and version', samples)
+  }
   if(action==='verify') await verifyPanels(withPanel)
+  if(action==='flows') await (await import('./panel-flows.mjs')).verifyFlows(withPanel,client)
   if(action==='all'||action==='screens') await screenshots()
   if(action==='all'||action==='bench'){
     for(let i=0;i<Number(samples);i++){

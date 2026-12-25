@@ -865,3 +865,47 @@ test('closing settings during save neither cancels nor repeats the write', async
   await job
   assert.deepEqual(ui.actions, [{ action: 'read' }, { action: 'context', contextWindow: 200000 }])
 })
+
+test('unmount during a manual refresh must not launch a follow-up network request', async t => {
+  let statusReads = 0
+  const ui = await mount(t, route => {
+    if (route === 'network') return { ok: true, mode: 'inherit' }
+    if (++statusReads > 1) return new Promise(() => {})
+    return { ok: true, windows: [{ minutes: 10080, remaining: 58 }] }
+  }, panelClock())
+  const pending = ui.button('刷新').props.onClick()
+  ui.dispose()
+  await pending
+  assert.equal(statusReads, 2)
+  assert.deepEqual(ui.actions, [{ action: 'read' }])
+})
+
+test('quota and event times are local 24-hour values, including midnight across a year boundary', async t => {
+  const year = new Date().getFullYear() + 1
+  const local = new Date(year, 0, 1, 0, 5, 7)
+  const ui = await mount(t, route => route === 'network' ? {
+    ok: true, mode: 'inherit', history: [{ at: local.toISOString(), ok: true, summary: '成功' }],
+  } : { ok: true, planType: 'pro', windows: [
+    { minutes: 10080, remaining: 0, resetsAt: local.getTime() / 1000 },
+    { minutes: 300, remaining: 80, resetsAt: new Date(year, 1, 28, 23, 59).getTime() / 1000 },
+  ] })
+  const panel = ui.find('data-section', 'quota')
+  assert.match(ui.text(panel), /1\/1 00:05/)
+  assert.match(ui.text(panel), /2\/28 23:59/)
+  assert.equal(ui.find('aria-label', '周额度剩余').props['aria-valuenow'], 0)
+  assert.equal(ui.find('aria-label', '五小时额度剩余').props['aria-valuenow'], 80)
+  await ui.expand('logs')
+  assert.match(ui.text(), /00:05:07成功/)
+})
+
+test('partial diagnostics omit unavailable counters while preserving real zeroes', async t => {
+  const ui = await mount(t, () => ({ ok: true, runtime: {
+    connected: true, active: 0, threads: 1, stats: { completed: 3, failed: 0 },
+    context: { model: 'test', purpose: 'main', budget: 0 },
+  }, lastUsage: { model: 'test', inputTokens: 2 } }))
+  await ui.expand('connection')
+  const details = ui.text(ui.find('data-collapsible', 'connection'))
+  assert.match(details, /完成 3.*失败 0/)
+  assert.match(details, /输入 2/)
+  assert.doesNotMatch(details, /undefined|NaN|Infinity|工具步骤|合计|取消 0/)
+})

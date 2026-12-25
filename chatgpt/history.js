@@ -1,7 +1,14 @@
-import { createHash } from 'node:crypto'
+import crypto from 'node:crypto'
 import { failure } from './rpc.js'
 
-const hashText = text => createHash('sha256').update(text).digest('hex')
+// These fingerprints are private to a live runtime. Feeding long multilingual
+// strings to Node as UTF-16 avoids transcoding them to UTF-8 every turn.
+// Keep the compact, one-shot path for short keys and plain ASCII.
+const encodingOf = text => text.length > 4096 && /[^\x00-\x7f]/.test(text) ? 'utf16le' : 'utf8'
+function hashText(text, encoding = encodingOf(text)) {
+  if (encoding === 'utf8' && crypto.hash) return crypto.hash('sha256', text)
+  return crypto.createHash('sha256').update(text, encoding).digest('hex')
+}
 
 function textOf(message) {
   const blocks = Array.isArray(message?.content) ? message.content : []
@@ -82,15 +89,21 @@ export function fingerprint(value) {
 
 // Validate the whole serialized prefix even when the host mutates an existing
 // message in place. Reuse the work for the next checkpoint, keeping only a
-// digest and the UTF-16 offset of the closing bracket between turns.
+// digest, encoding and closing bracket offset between turns.
 export function historyStamp(messages, previous) {
   const json = JSON.stringify(messages)
   const end = json.length - 1
-  if (!previous) return { digest: hashText(json), end }
+  const encoding = encodingOf(json)
+  if (!previous) return { digest: hashText(json, encoding), end, encoding }
   if (json[previous.end] !== ',') return
-  const hash = createHash('sha256').update(json.slice(0, previous.end))
-  if (hash.copy().update(']').digest('hex') !== previous.digest) return
-  return { digest: hash.update(json.slice(previous.end)).digest('hex'), end }
+  const hash = crypto.createHash('sha256').update(json.slice(0, previous.end), previous.encoding)
+  if (hash.copy().update(']', previous.encoding).digest('hex') !== previous.digest) return
+  // The first long or multilingual turn can change the encoding. Validate
+  // against the previous stamp before building the new one from scratch.
+  const digest = previous.encoding === encoding
+    ? hash.update(json.slice(previous.end), encoding).digest('hex')
+    : hashText(json, encoding)
+  return { digest, end, encoding }
 }
 
 function toolAlias(name, used) {

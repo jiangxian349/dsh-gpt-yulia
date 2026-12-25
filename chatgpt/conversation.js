@@ -39,6 +39,7 @@ function isTurnFrame(method, params) {
 
 export class Conversation {
   queue = []
+  head = 0
   calls = new Map()
   operations = new Map()
   pendingRpc = new Map()
@@ -166,9 +167,22 @@ export class Conversation {
     }
     if (this.closed) throw this.closed
     signal?.throwIfAborted()
-    const frame = this.queue.shift()
+    // A blocked consumer can have thousands of ready deltas. Release each
+    // frame immediately and compact at most half a backing array at a time.
+    const frame = this.queue[this.head]
+    this.queue[this.head++] = undefined
+    if (this.head === this.queue.length) this.resetQueue()
+    else if (this.head >= 1024 && this.head * 2 >= this.queue.length) {
+      this.queue = this.queue.slice(this.head)
+      this.head = 0
+    }
     if (frame.receivedAt > deadline) throw failure('TIMEOUT', '等待 ChatGPT 有效输出超时。')
     return frame
+  }
+
+  resetQueue() {
+    this.queue.length = 0
+    this.head = 0
   }
 
   close(error = failure('ABORTED', '会话已结束')) {
@@ -183,7 +197,7 @@ export class Conversation {
     this.calls.clear()
     this.operations.clear()
     this.pendingRpc.clear()
-    this.queue.length = 0
+    this.resetQueue()
   }
 
   async *step(messages, delta, attachments, effort, signal, { purpose, budget, firstTimeout, replayed, onUsage, onOutput, hostTokens, stamp } = {}) {
@@ -355,7 +369,7 @@ export class Conversation {
         yield* publish({ type: 'block-end', index: index++, block: { type: 'tool-call', id: callId, name, arguments: args } })
         // Drain concurrent calls already received. Later ones stay queued until
         // DSH has returned every result from this step.
-        if (this.queue[0]?.event.method === 'item/tool/call') continue
+        if (this.queue[this.head]?.event.method === 'item/tool/call') continue
         this.answer = fingerprint([text, [...this.calls.keys()]])
         if (usage) yield* publish({ type: 'usage', usage })
         return 'tool-calls'
@@ -367,7 +381,7 @@ export class Conversation {
         this.pendingRpc.clear()
         this.replayed = undefined
         this.turnId = null
-        this.queue.length = 0
+        this.resetQueue()
         yield* endBlock()
         if (p.turn.status === 'interrupted') throw failure('ABORTED', '请求已取消')
         if (p.turn.status !== 'completed') throw turnFailure(p.turn.error)

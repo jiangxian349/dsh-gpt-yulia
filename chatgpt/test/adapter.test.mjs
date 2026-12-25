@@ -1353,3 +1353,20 @@ test('concurrent unload waits for the Codex child to close even without a home c
   assert.equal(runtime.threads.size, 0)
   assert.equal(runtime.locks.size, 0)
 })
+
+test('unload immediately invalidates cached status and model data for stale handles', async t => {
+  const { runtime, adapter } = setup(t)
+  const first = await runtime.status()
+  assert.ok(first.models.length)
+  assert.ok(runtime.catalog.size)
+  const closing = runtime.close()
+  const checks = [
+    assert.rejects(runtime.status(), { code: 'ABORTED' }),
+    assert.rejects(runtime.models(), { code: 'ABORTED' }),
+  ]
+  await Promise.all([closing, ...checks])
+  assert.equal(runtime.catalog, undefined)
+  assert.equal(runtime.statusCache, null)
+  assert.equal(runtime.windows.size + runtime.windowHints.size, 0)
+  assert.deepEqual(await adapter.listModels(), [])
+})

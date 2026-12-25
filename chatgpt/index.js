@@ -112,6 +112,11 @@ export class Runtime {
     this.cancelStatus()
     for (const waiter of this.waiting) waiter.finish(error)
     for (const key of this.sessions.keys()) this.drop(key, error)
+    this.clearAccountData()
+    for (const key of Object.keys(this.stats)) this.stats[key] = 0
+  }
+
+  clearAccountData() {
     this.authenticated = false
     this.catalog = undefined
     this.expires = 0
@@ -123,7 +128,6 @@ export class Runtime {
     this.lastRecovery = undefined
     this.history = []
     this.report = undefined
-    for (const key of Object.keys(this.stats)) this.stats[key] = 0
     this.windows.clear()
     this.windowHints.clear()
   }
@@ -187,13 +191,11 @@ export class Runtime {
   }
 
   assertAccount(epoch, rpc) {
+    if (this.stopped) throw failure('ABORTED', '插件已卸载')
     if (epoch !== this.accountEpoch) throw failure('INVALID_CREDENTIAL', '登录状态已更改，请刷新后重试。')
     // A child can exit after its final reply but before the awaiting handler
     // resumes. Its last snapshot cannot authorize the next child process.
-    if (rpc?.closed) {
-      if (this.stopped) throw failure('ABORTED', '插件已卸载')
-      throw failure('TRANSPORT', 'Codex 连接已断开，请刷新后重试。')
-    }
+    if (rpc?.closed) throw failure('TRANSPORT', 'Codex 连接已断开，请刷新后重试。')
   }
 
   // Old operations may settle after a new login. Only their own references
@@ -235,6 +237,7 @@ export class Runtime {
   }
 
   async models(force = false) {
+    if (this.stopped) throw failure('ABORTED', '插件已卸载')
     if (!force && this.expires > Date.now()) return this.catalog
     return this.shared('refreshing', async () => {
       const epoch = this.accountEpoch
@@ -355,6 +358,7 @@ export class Runtime {
   }
 
   async status(force) {
+    if (this.stopped) throw failure('ABORTED', '插件已卸载')
     if (this.switching) await this.switching.catch(() => {})
     if (!force && !this.checking && this.authenticated && this.statusCache?.expires > Date.now()) {
       return this.withDiagnostics(this.statusCache.data)
@@ -783,6 +787,8 @@ export class Runtime {
   async #shutdown() {
     this.stopped = true
     this.cancelStatus()
+    this.clearAccountData()
+    this.proxy.resetMeasurements()
     clearInterval(this.sweep)
     const reason = failure('ABORTED', '插件已卸载')
     for (const waiter of this.waiting) waiter.finish(reason)

@@ -46,7 +46,16 @@ window.__ModuleLoader__.load({
         })
         if (res.status === 404) {
           if (readOnly && i < 2) {
-            await new Promise(resolve => setTimeout(resolve, 450 * (i + 1)))
+            await new Promise(resolve => {
+              const finish = () => {
+                clearTimeout(timer)
+                signal.removeEventListener('abort', finish)
+                resolve()
+              }
+              const timer = setTimeout(finish, 450 * (i + 1))
+              if (signal.aborted) finish()
+              else signal.addEventListener('abort', finish, { once: true })
+            })
             continue
           }
           throw new Error('DSH 尚未加载 ChatGPT 插件接口。请等待热重载完成，再点右上角「刷新」。')
@@ -144,7 +153,7 @@ window.__ModuleLoader__.load({
       const plan = planLabels.get(data?.planType)
       const title = buckets.map(w => {
         const reset = resetDate(w)
-        return period(w.minutes) + '剩余 ' + w.remaining + '%' + (reset ? ' · ' + reset.toLocaleString() + ' 重置' : '')
+        return period(w.minutes) + '剩余 ' + w.remaining + '%' + (reset ? ' · ' + reset.getFullYear() + '/' + localDateTime(reset) + ' 重置' : '')
       }).join('\n')
       const label = buckets.length ? [plan, ...buckets.map(w => period(w.minutes) + ' ' + w.remaining + '%')].filter(Boolean).join(' · ') : ''
       const displayed = label || (busy ? '刷新中…' : loginRejected ? '请登录 ChatGPT'
@@ -211,11 +220,12 @@ window.__ModuleLoader__.load({
       if (!date) return '重置时间未知'
       const diff = date.getTime() - Date.now()
       if (diff <= 0) return '已到重置时间，请刷新确认'
-      const local = date.toLocaleString('zh-CN', {
-        month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
-      })
-      return remainingText(diff) + ' · ' + local
+      return remainingText(diff) + ' · ' + localDateTime(date)
     }
+
+    const twoDigits = n => String(n).padStart(2, '0')
+    const hoursMinutes = date => twoDigits(date.getHours()) + ':' + twoDigits(date.getMinutes())
+    const localDateTime = date => (date.getMonth() + 1) + '/' + date.getDate() + ' ' + hoursMinutes(date)
 
     function remainingText(diff) {
       if (diff < 60_000) return '即将重置'
@@ -245,7 +255,7 @@ window.__ModuleLoader__.load({
       if (!iso) return ''
       try {
         const d = new Date(iso)
-        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        return Number.isFinite(d.getTime()) ? hoursMinutes(d) + ':' + twoDigits(d.getSeconds()) : ''
       } catch {
         return ''
       }
@@ -332,7 +342,7 @@ window.__ModuleLoader__.load({
       if (!saving && !notice) return null
       const saveState = saving ? 'saving' : notice.kind === 'error' ? 'error' : 'saved'
       return h('span', { 'data-save-state': saveState, role: saveState === 'error' ? 'alert' : 'status',
-        style: { fontSize: '11px', minWidth: 0, overflowWrap: 'anywhere' } },
+        style: { fontSize: '12px', minWidth: 0, overflowWrap: 'anywhere' } },
         saveState === 'saving' && h('span', { style: { opacity: 0.65 } }, '保存中…'),
         saveState === 'saved' && h('span', { style: { color: COLOR_OK } }, '已保存'),
         saveState === 'error' && h('span', { style: { color: COLOR_ERR } }, notice.text || '保存失败'))
@@ -553,7 +563,7 @@ window.__ModuleLoader__.load({
         '未找到包含「' + doc.nodeSearch + '」的节点')
       return h('div', {
         ref: viewport, 'data-node-list': showSearch ? 'scrollable' : 'flat',
-        'data-compact': compact ? 'true' : undefined, role: 'list', 'aria-label': '节点优先级',
+        'data-compact': compact ? 'true' : undefined, role: 'list', 'aria-label': '节点优先级', tabIndex: showSearch ? 0 : undefined,
         onScroll: windowed ? e => setFirst(Math.floor(e.currentTarget.scrollTop / stride)) : undefined,
         style: showSearch ? { maxHeight: '360px', overflowY: 'auto', overflowAnchor: 'none', paddingRight: '4px' } : undefined,
       }, h('div', { style: {
@@ -856,7 +866,7 @@ window.__ModuleLoader__.load({
                 background: 'rgba(128,128,128,0.06)', color: 'inherit',
               },
             }),
-            searchQuery && h('span', { style: { fontSize: '11px', opacity: 0.62, whiteSpace: 'nowrap' } }, `匹配 ${visibleNodes.length}/${doc.nodeOrder.length}`),
+            searchQuery && h('span', { style: { fontSize: '12px', opacity: 0.62, whiteSpace: 'nowrap' } }, `匹配 ${visibleNodes.length}/${doc.nodeOrder.length}`),
             searchQuery && h('button', {
               type: 'button',
               className: 'dsh-gpt-btn',
@@ -879,14 +889,15 @@ window.__ModuleLoader__.load({
               '未读到独享节点，请先诊断连接或同步本机 Clash 节点。')
             : h('div', null,
               h(NodeTable, { key: preview + ':' + searchQuery, doc, visibleNodes, showSearch, searchQuery }),
-              !preview && h('div', { style: { fontSize: '11px', opacity: 0.62, marginTop: '6px' } },
+              !preview && h('div', { style: { fontSize: '12px', opacity: 0.62, marginTop: '6px' } },
                 searchQuery
                   ? '按完整列表调整并自动保存。清空搜索后可拖动排序。'
                   : '拖动或使用箭头排序，取消勾选可跳过节点。修改自动保存。')),
           doc.clashNotice && h(NoticeBox, { notice: doc.clashNotice, style: { marginTop: '8px' } }))
     }
 
-    const formatTokens = n => n.toLocaleString('en-US') + ' token'
+    const grouped = n => String(n).replace(/\B(?=(?:\d{3})+$)/g, ',')
+    const formatTokens = n => grouped(n) + ' token'
     function parseWindow(text) {
       const match = /^([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\s*([km]?)$/i.exec(text.trim().replace(/，/g, ','))
       return match ? Number(match[1].replace(/,/g, '')) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] || 1) : NaN
@@ -942,7 +953,7 @@ window.__ModuleLoader__.load({
       const overLimit = value && maximum && value > maximum
       let limitApplied = false
       let tip = ''
-      if (invalid) tip = '请输入 1 至 ' + limit.toLocaleString('en-US') + ' 之间的整数，可使用 K 或 M。'
+      if (invalid) tip = '请输入 1 至 ' + grouped(limit) + ' 之间的整数，可使用 K 或 M。'
       else if ((value || advertised) && !fits(Math.min(value ?? advertised, maximum ?? limit))) {
         tip = '当前窗口不足以满足 DSH 自动压缩策略（预留 ' + formatTokens(compaction.headroom) + '）。请增大窗口或调整 DSH 压缩设置。'
       }
@@ -1039,7 +1050,7 @@ window.__ModuleLoader__.load({
       }
 
       async function act(action, params = {}) {
-        if (lock.current) return
+        if (!mounted.current || lock.current) return
         lock.current = true
         setPending({ action, ...params })
         if (action !== 'read') setResult(null)
@@ -1310,54 +1321,111 @@ window.__ModuleLoader__.load({
           : !error && h('div', { className: 'yg-caption' }, busy ? '正在读取模型…' : '暂无可用模型，请刷新模型。')))
     }
 
-    function Panel({ useSessions, directories }) {
+    function AccountHeader({ state, runtime, manualRefreshing, loadDoctor }) {
       useMinuteTick()
-      const state = useStatus()
       const { busy, data, error, at } = state
-      const doc = useDoctorController(state)
-      const { route, current, proxySettings: ps, loadError: doctorLoadError, reload: loadDoctor } = doc
-      const { runtime, lastRecovery, lastUsage } = current || {}
-      const { context, stats, lastFailure } = runtime || {}
-      const gateway = route.gateway
-      const plan = planLabels.get(data?.planType)
       const subtitle = error ? state.loginRejected ? '请重新登录 ChatGPT' : 'ChatGPT 连接异常' : data ? '已通过 Codex 登录' :
         runtime?.connected ? '本机 Codex 已启动，正在检查 ChatGPT…' : '正在启动本机 Codex…'
       const headerTimeText = error ? at ? '上次成功 ' + shortTime(at) : '检查未通过' : ago(at)
-      const manualRefreshing = doc.busy
       const manualRefresh = async () => { await refresh(true); await loadDoctor() }
-      const logsSummary = doc.history.length + ' 条记录'
-      const system = ps.systemProxy.enabled
-      const clashSummary = ps.effective.label + (system == null ? '' : system ? ' · 系统代理已开' : ' · 系统代理已关')
-      const connSummary = runtime?.connected ? '本机 Codex · 进程运行中' : '本机 Codex · 进程未连接'
+      return h('header', { className: 'yg-header' },
+        h('div', null,
+          h('h2', null, 'ChatGPT', h('span', { className: 'yg-byline' }, 'Yulia')),
+          h('span', { className: 'yg-login', role: 'status', style: error ? { color: COLOR_ERR } : undefined }, subtitle)),
+        h('div', { className: 'yg-actions' },
+          h('span', { className: 'yg-updated' }, headerTimeText),
+          h('button', {
+            type: 'button', className: 'dsh-gpt-btn', onClick: manualRefresh, disabled: manualRefreshing,
+          }, h(RefreshIcon, { spinning: busy }), busy ? '刷新中…' : '刷新')))
+    }
+
+    function QuotaSection({ state, plan, manualRefreshing }) {
+      useMinuteTick()
+      const { busy, data, error } = state
       const windows = data?.windows || []
       const loadingQuota = !data && !error
       const hasGoodQuota = windows.length > 0
+      return h('div', { 'data-section': 'quota', 'aria-busy': busy },
+        h(SectionTitle, {
+          action: plan && h('span', { 'data-plan': data.planType, title: 'Codex · ' + data.planType }, 'ChatGPT ' + plan),
+        }, '剩余额度'),
+        loadingQuota
+          ? h('div', { className: 'yg-quota-note', role: 'status' }, '正在读取订阅额度…')
+          : !hasGoodQuota
+            ? h('div', { 'data-quota-error': 'true', className: 'yg-quota-note' },
+              h('span', null, error ? state.loginRejected ? '重新登录后刷新额度。' : '连接恢复后可查看额度。'
+                : '暂时读不到订阅额度，仍可尝试发送消息。'),
+              !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true),
+                disabled: manualRefreshing }, manualRefreshing ? '刷新中…' : '重试读取'))
+            : h('div', { 'data-quota-windows': windows.length, style: {
+              gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))',
+            } }, windows.map((w, i) => h(WindowCard, { key: i, window: w }))))
+    }
+
+    function ConnectionDetails({ doc, data, plan }) {
+      const { runtime, lastRecovery, lastUsage } = doc.current || {}
+      const { context, stats, lastFailure } = runtime || {}
+      const { gateway } = doc.route
+      // A cached response from a previous plugin version can lack counters.
+      // Keep real zeros and omit fields that were not reported.
+      const parts = (...items) => items.filter(Boolean).join(' · ')
+      const metric = (label, value, unit = '') => Number.isFinite(value) ? label + grouped(value) + unit : ''
+      const line = (label, ...items) => {
+        const text = parts(...items)
+        return text ? h(Line, { label }, text) : null
+      }
+      const input = context && Number.isFinite(context.occupied) && context.budget > 0
+      const remaining = input ? 1 - context.occupied / context.budget : null
+      return h('div', null,
+        h(Line, { label: '通路' }, '本机 Codex app-server · ' +
+          (runtime?.connected == null ? '待确认' : runtime.connected ? '已连接' : '未连接')),
+        h(Line, { label: '指令' }, '使用 DSH 系统指令，隔离 Codex 个人指令和内置工具'),
+        h(Line, { label: '工具' }, '由 DSH 审批、执行并回传结果'),
+        h(Line, { label: '上下文' }, 'DSH 管理历史和压缩。输出上限用于估算预算，Codex 接口无法强制指定输出上限或温度。'),
+        h(Line, { label: '代理' }, doc.proxySettings.effective.label),
+        plan && h(Line, { label: '订阅' }, 'ChatGPT ' + plan + ' · Codex 套餐标识 ' + data.planType),
+        doc.route.warning && h(NoticeBox, { notice: { kind: 'warn', text: doc.route.warning } }),
+        doc.route.lastSync && line('节点同步', shortTime(doc.route.lastSync)),
+        h(Line, { label: '额度' }, '通过本机 Codex 查询 ChatGPT 订阅额度'),
+        h(Line, { label: '凭证' }, '复用本机 Codex 登录，重新登录请运行 codex login'),
+        runtime && line('运行诊断', metric('处理中 ', runtime.active), metric('排队 ', runtime.waiting),
+          metric('工具待回传 ', runtime.pendingTools)),
+        runtime && line('线程', metric('已用 ', runtime.threads), metric('上限 ', runtime.maxThreads),
+          metric('创建中 ', runtime.creating)),
+        context && h(Line, { label: '最近上下文' }, parts(context.model, context.purpose === 'compaction' ? '摘要' : '对话',
+          input && ('约 ' + grouped(context.occupied) + ' / ' + formatTokens(context.budget)),
+          metric('DSH 窗口 ', context.advertised), metric('Codex 窗口 ', context.measured) || 'Codex 窗口待上报'),
+          input && h('div', { title: '剩余输入预算 ' + percent(remaining) }, h(Meter, { fraction: remaining }))),
+        stats && line('本次运行', metric('完成 ', stats.completed), metric('工具步骤 ', stats.toolSteps),
+          metric('取消 ', stats.cancelled), metric('失败 ', stats.failed), metric('恢复尝试 ', stats.recoveries),
+          metric('', stats.tokens, ' token')),
+        gateway?.listening && line('本机网关', metric('活动隧道 ', gateway.active), metric('请求 ', gateway.total),
+          metric('失败 ', gateway.failed)),
+        lastFailure && line('最近失败', shortTime(lastFailure.at), lastFailure.code),
+        lastRecovery && line('最近恢复', shortTime(lastRecovery.at), lastRecovery.code, lastRecovery.action),
+        lastUsage && line('最近用量', lastUsage.model, metric('输入 ', lastUsage.inputTokens),
+          metric('缓存读取 ', lastUsage.cacheReadTokens), metric('缓存写入 ', lastUsage.cacheWriteTokens),
+          metric('输出 ', lastUsage.outputTokens), metric('合计 ', lastUsage.turnTokens)),
+        h('div', { className: 'yg-caption', style: { marginTop: '8px' } },
+          '设置保存在 ~/.dsh/dsh-gpt-yulia.local.json。热重载后，运行统计与排查日志会重置。'))
+    }
+
+    function Panel({ useSessions, directories }) {
+      const state = useStatus()
+      const { busy, data, error } = state
+      const doc = useDoctorController(state)
+      const { route, current, proxySettings: ps, loadError: doctorLoadError, reload: loadDoctor } = doc
+      const runtime = current?.runtime
+      const plan = planLabels.get(data?.planType)
+      const logsSummary = doc.history.length + ' 条记录'
+      const system = ps.systemProxy.enabled
+      const clashSummary = ps.effective.label + (system == null ? '' : system ? ' · 系统代理已开' : ' · 系统代理已关')
+      const connSummary = runtime?.connected == null ? '本机 Codex · 待确认' :
+        runtime.connected ? '本机 Codex · 进程运行中' : '本机 Codex · 进程未连接'
       return h('div', { className: 'dsh-gpt-panel' },
-        h('header', { className: 'yg-header' },
-          h('div', null,
-            h('h2', null, 'ChatGPT', h('span', { className: 'yg-byline' }, 'Yulia')),
-            h('span', { className: 'yg-login', role: 'status', style: error ? { color: COLOR_ERR } : undefined }, subtitle)),
-          h('div', { className: 'yg-actions' },
-            h('span', { className: 'yg-updated' }, headerTimeText),
-            h('button', {
-              type: 'button', className: 'dsh-gpt-btn', onClick: manualRefresh, disabled: manualRefreshing,
-            }, h(RefreshIcon, { spinning: busy }), busy ? '刷新中…' : '刷新'))),
+        h(AccountHeader, { state, runtime, manualRefreshing: doc.busy, loadDoctor }),
         h(TopDiagnosisSection, { doc, doctorLoadError, onReloadDoctor: loadDoctor }),
-        h('div', { 'data-section': 'quota', 'aria-busy': busy },
-          h(SectionTitle, {
-            action: plan && h('span', { 'data-plan': data.planType, title: 'Codex · ' + data.planType }, 'ChatGPT ' + plan),
-          }, '剩余额度'),
-          loadingQuota
-            ? h('div', { className: 'yg-quota-note', role: 'status' }, '正在读取订阅额度…')
-            : !hasGoodQuota
-              ? h('div', { 'data-quota-error': 'true', className: 'yg-quota-note' },
-                h('span', null, error ? state.loginRejected ? '重新登录后刷新额度。' : '连接恢复后可查看额度。'
-                  : '暂时读不到订阅额度，仍可尝试发送消息。'),
-                !error && h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true),
-                  disabled: manualRefreshing }, manualRefreshing ? '刷新中…' : '重试读取'))
-              : h('div', { 'data-quota-windows': windows.length, style: {
-                gridTemplateColumns: windows.length === 1 ? 'minmax(0, 1fr)' : 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))',
-              } }, windows.map((w, i) => h(WindowCard, { key: i, window: w })))),
+        h(QuotaSection, { state, plan, manualRefreshing: doc.busy }),
         h('div', { 'data-section': 'collapsibles' },
           h(ContextSection, { doc, useSessions, directories }),
 
@@ -1379,7 +1447,7 @@ window.__ModuleLoader__.load({
                     borderTop: i === 0 ? 'none' : '1px solid rgba(128,128,128,0.12)',
                   },
                 },
-                  h('span', { style: { fontSize: '11px', opacity: 0.55, fontVariantNumeric: 'tabular-nums' } }, shortTime(item.at)),
+                  h('span', { style: { fontSize: '12px', opacity: 0.55, fontVariantNumeric: 'tabular-nums' } }, shortTime(item.at)),
                   h(StatusDot, { color: item.ok ? COLOR_OK : COLOR_ERR, size: 7 }),
                   h('span', { style: { opacity: 0.88, minWidth: 0, overflowWrap: 'anywhere' } }, item.summary || item.rootCause))))
               : h('div', { style: { fontSize: '12px', opacity: 0.6 } }, '暂无诊断或自动修复记录。')),
@@ -1396,49 +1464,15 @@ window.__ModuleLoader__.load({
 
           h(ModelsSection, { doc, data, busy, error, useSessions, directories }),
 
-          /* Connection & security details — hidden by default */
           h(CollapsibleSection, {
-            id: 'connection',
-            title: '连接与安全详情',
-            summary: connSummary,
+            id: 'connection', title: '连接与安全详情', summary: connSummary,
             summaryColor: route.warning || error ? COLOR_WARN : undefined,
-
-          },
-            () => h('div', null,
-              h(Line, { label: '通路' }, '本机 Codex app-server · ' + (runtime?.connected ? '已连接' : '未连接')),
-              h(Line, { label: '指令' }, '使用 DSH 系统指令，隔离 Codex 个人指令和内置工具'),
-              h(Line, { label: '工具' }, '由 DSH 审批、执行并回传结果'),
-              h(Line, { label: '上下文' }, '由 DSH 管理历史和压缩。输出上限用于预算估算，Codex 接口不支持强制指定输出上限或温度。'),
-              h(Line, { label: '代理' }, ps.effective.label),
-              plan && h(Line, { label: '订阅' }, 'ChatGPT ' + plan + ' · Codex 套餐标识 ' + data.planType),
-              route.warning && h(NoticeBox, { notice: { kind: 'warn', text: route.warning } }),
-              route.lastSync && h(Line, { label: '节点同步' }, shortTime(route.lastSync)),
-              h(Line, { label: '额度' }, '通过本机 Codex 查询 ChatGPT 订阅额度'),
-              h(Line, { label: '凭证' }, '复用本机 Codex 登录，如需重新登录请运行 codex login'),
-              runtime && h(Line, { label: '运行诊断' }, runtime.active + ' 个请求处理中 · ' + runtime.waiting +
-                ' 个排队 · ' + runtime.pendingTools + ' 个工具待回传'),
-              runtime && h(Line, { label: '线程' }, runtime.threads + '/' + runtime.maxThreads + ' · 创建中 ' + runtime.creating),
-              context && h(Line, { label: '最近上下文' }, context.model + ' · ' + (context.purpose === 'compaction' ? '摘要' : '对话') +
-                ' · 约 ' + context.occupied + ' / ' + context.budget + ' token · DSH 窗口 ' + context.advertised +
-                ' · Codex 窗口 ' + (context.measured || '待上报'),
-                h('div', { title: '剩余输入预算 ' + percent(1 - context.occupied / context.budget) },
-                  h(Meter, { fraction: 1 - context.occupied / context.budget }))),
-              stats && h(Line, { label: '本次运行' }, '完成 ' + stats.completed + ' · 工具步骤 ' + stats.toolSteps +
-                ' · 取消 ' + stats.cancelled + ' · 失败 ' + stats.failed + ' · 恢复尝试 ' + stats.recoveries + ' · ' + stats.tokens + ' token'),
-              gateway?.listening && h(Line, { label: '本机网关' }, '活动隧道 ' + gateway.active + ' · 请求 ' + gateway.total + ' · 失败 ' + gateway.failed),
-              lastFailure && h(Line, { label: '最近失败' }, shortTime(lastFailure.at) + ' · ' + lastFailure.code),
-              lastRecovery && h(Line, { label: '最近恢复' }, shortTime(lastRecovery.at) + ' · ' + lastRecovery.code + ' · ' + lastRecovery.action),
-              lastUsage && h(Line, { label: '最近用量' }, lastUsage.model + ' · 输入 ' + lastUsage.inputTokens +
-                ' · 缓存读取 ' + lastUsage.cacheReadTokens + ' · 缓存写入 ' + lastUsage.cacheWriteTokens +
-                ' · 输出 ' + lastUsage.outputTokens + ' · 合计 ' + lastUsage.turnTokens),
-              h('div', { style: { fontSize: '11px', opacity: 0.48, marginTop: '8px' } },
-                '上下文窗口、代理配置与节点优先级保存在 ~/.dsh/dsh-gpt-yulia.local.json。运行统计与排查日志在热重载后重置。')))),
-      )
+          }, h(ConnectionDetails, { doc, plan, data }))))
     }
 
     /* ---------------- composer badge & shared styles ---------------- */
-    const BADGE_STYLE_ID = 'dsh-gpt-quota-badge-style'
-    const BADGE_STYLE_CSS = `
+    const STYLE_ID = 'dsh-gpt-quota-badge-style'
+    const STYLE_CSS = `
 @keyframes dsh-gpt-spin { to { transform: rotate(360deg) } }
 .dsh-gpt-badge {
   display: inline-flex; align-items: center; gap: 5px; font-size: 12px; line-height: 1.4; padding: 2px 6px;
@@ -1450,7 +1484,7 @@ window.__ModuleLoader__.load({
 .dsh-gpt-spin { animation: dsh-gpt-spin .85s linear infinite; transform-origin: center }
 .dsh-gpt-panel {
   container-type: inline-size; width: 100%; max-width: 720px; min-width: 0;
-  font: 13px/1.5 system-ui,"Microsoft YaHei UI",sans-serif;
+  font: 13px/1.5 "Microsoft YaHei UI",system-ui,sans-serif;
   font-variant-numeric: tabular-nums; color: inherit; text-align: start;
   --yg-dim: color-mix(in srgb, currentColor 71%, transparent);
   --yg-line: color-mix(in srgb, currentColor 10%, transparent);
@@ -1498,7 +1532,7 @@ window.__ModuleLoader__.load({
 .dsh-gpt-panel .yg-health > :last-child:not(:first-child) { display: flex; align-items: center; gap: 10px; margin-left: auto }
 .dsh-gpt-panel .yg-health button, .dsh-gpt-panel .yg-side-action button { background: transparent; color: var(--yg-info) }
 .dsh-gpt-panel .yg-layer { display: grid; grid-template-columns: 8px minmax(70px, 24%) 1fr; gap: 10px; align-items: baseline; font-size: 12px; overflow-wrap: anywhere }
-.dsh-gpt-panel [data-plan] { font-size: 12px; font-weight: 500; color: var(--yg-dim) }
+.dsh-gpt-panel [data-plan] { font-size: 12px; font-weight: 600; color: var(--yg-dim) }
 .dsh-gpt-panel .yg-quota-note { padding: 14px 16px; font-size: 12px }
 .dsh-gpt-panel [data-quota-windows] { display: grid; gap: 10px }
 .dsh-gpt-panel .yg-window {
@@ -1527,7 +1561,7 @@ window.__ModuleLoader__.load({
 .dsh-gpt-panel .dsh-gpt-collapse-btn > svg { opacity: .8 }
 .dsh-gpt-panel .dsh-gpt-collapse-btn > svg:last-child { opacity: .52 }
 .dsh-gpt-panel .dsh-gpt-collapse-btn[aria-expanded=true] > svg:last-child { transform: rotate(90deg) }
-.dsh-gpt-panel .yg-disclosure-label { font-weight: 500 }
+.dsh-gpt-panel .yg-disclosure-label { font-weight: 600 }
 .dsh-gpt-panel .yg-disclosure-summary { min-width: 0; text-align: right; color: var(--yg-dim);
   font-size: 12px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
 .dsh-gpt-panel .yg-detail { padding: 2px 15px 16px; overflow-wrap: anywhere; font-size: 12px }
@@ -1538,8 +1572,8 @@ window.__ModuleLoader__.load({
 .dsh-gpt-panel .yg-model { padding: 10px 0; border-top: 1px solid var(--yg-line) }
 .dsh-gpt-panel .yg-model:last-child { padding-bottom: 0 }
 .dsh-gpt-panel .yg-model strong { font-size: 13px; font-weight: 600 }
-.dsh-gpt-panel [data-current-model] { margin-left: 8px; font-weight: 500; color: var(--yg-ok) }
-.dsh-gpt-panel .yg-effort { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px }
+.dsh-gpt-panel [data-current-model] { margin-left: 8px; font-weight: 600; color: var(--yg-ok) }
+.dsh-gpt-panel .yg-effort { display: flex; flex-wrap: wrap; gap: 4px; font-size: 12px }
 .dsh-gpt-panel .yg-effort > span { padding: 2px 7px; background: var(--yg-hover); border-radius: 6px }
 .dsh-gpt-panel .yg-effort [data-default] { color: var(--yg-info); background: color-mix(in srgb, currentColor 11%, transparent) }
 .dsh-gpt-panel .dsh-gpt-node-row {
@@ -1560,14 +1594,14 @@ window.__ModuleLoader__.load({
   opacity: .42; user-select: none
 }
 .dsh-gpt-panel [draggable=false] .yg-grip { visibility: hidden }
-.dsh-gpt-panel .yg-rank { color: var(--yg-dim); font-size: 11px; text-align: center }
+.dsh-gpt-panel .yg-rank { color: var(--yg-dim); font-size: 12px; text-align: center }
 .dsh-gpt-panel .dsh-gpt-node-row input { accent-color: var(--yg-ok); margin: 0 }
 .dsh-gpt-panel .yg-node-name { display: flex; align-items: center; gap: 6px; min-width: 0 }
 .dsh-gpt-panel .yg-node-name > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.dsh-gpt-panel .yg-current { color: var(--yg-ok); font-size: 11px; font-weight: 600; flex: none }
-.dsh-gpt-panel .dsh-gpt-node-type { white-space: nowrap; font-size: 11px; color: var(--yg-dim); max-width: 75px;
+.dsh-gpt-panel .yg-current { color: var(--yg-ok); font-size: 12px; font-weight: 600; flex: none }
+.dsh-gpt-panel .dsh-gpt-node-type { white-space: nowrap; font-size: 12px; color: var(--yg-dim); max-width: 75px;
   overflow: hidden; text-overflow: ellipsis; flex: none }
-.dsh-gpt-panel .yg-latency { font-size: 11px; background: transparent; border: 0; text-align: right; min-width: 44px; padding: 4px 0 }
+.dsh-gpt-panel .yg-latency { font-size: 12px; background: transparent; border: 0; text-align: right; min-width: 44px; padding: 4px 0 }
 .dsh-gpt-panel .yg-latency:not(:disabled):hover { text-decoration: underline }
 .dsh-gpt-panel .dsh-gpt-node-actions { display: flex; align-items: center; gap: 3px }
 .dsh-gpt-panel .dsh-gpt-node-actions button { padding: 3px 7px; min-height: 26px; border-radius: 6px }
@@ -1640,28 +1674,25 @@ window.__ModuleLoader__.load({
 @media (prefers-reduced-motion:reduce) { .dsh-gpt-spin { animation: none } }
 `
 
-    function ensureBadgeStyles() {
-      if (typeof document === 'undefined' || !document.head) return null
-      let style = document.getElementById(BADGE_STYLE_ID)
-      if (style) {
-        style.textContent = BADGE_STYLE_CSS
-        return style
+    // Hot reload can install the replacement before disposing the old scope.
+    // Share a single style element until both the panel and badge are retired.
+    const styleOwners = Symbol.for('dsh-gpt-yulia.styleOwners')
+    function installStyles() {
+      if (typeof document === 'undefined' || !document.head) return () => {}
+      let style = document.getElementById(STYLE_ID)
+      if (!style?.[styleOwners]) {
+        // Older clients remove their own element unconditionally on unload.
+        style?.remove()
+        style = document.createElement('style')
+        style.id = STYLE_ID
+        style[styleOwners] = new Set()
+        document.head.appendChild(style)
       }
-      style = document.createElement('style')
-      style.id = BADGE_STYLE_ID
-      style.textContent = BADGE_STYLE_CSS
-      document.head.appendChild(style)
-      return style
-    }
-
-    function installBadgeStyles() {
-      const style = ensureBadgeStyles()
+      if (style.textContent !== STYLE_CSS) style.textContent = STYLE_CSS
+      const owner = Symbol()
+      style[styleOwners].add(owner)
       return () => {
-        if (!style) return
-        try {
-          if (typeof style.remove === 'function') style.remove()
-          else style.parentNode?.removeChild?.(style)
-        } catch {}
+        if (style[styleOwners].delete(owner) && !style[styleOwners].size) style.remove()
       }
     }
 
@@ -1687,8 +1718,8 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'modelDirectories'],
       apply(ctx) {
-        if (ctx.effect) ctx.effect(() => installBadgeStyles())
-        else ensureBadgeStyles()
+        if (ctx.effect) ctx.effect(installStyles)
+        else installStyles()
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name: 'settings.section', id: 'dsh-gpt-yulia-settings', order: 18, label: () => 'ChatGPT 订阅',
         }, props => h(Panel, { ...props, directories: ctx.get?.('modelDirectories') })))

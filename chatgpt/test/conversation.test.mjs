@@ -244,3 +244,48 @@ test('irrelevant notification bursts do not accumulate before turn admission or 
   assert.equal(s.receive({ id: 23, method: 'future/approval', params: {} }), false)
   s.close()
 })
+
+test('interleaved stream bursts retain FIFO order, discard consumed frames and restart at the next turn', async () => {
+  const s = Object.assign(new Conversation({ closed: true }, 'local', 'stamp', new Map()), { active: true, turnId: 'turn' })
+  let sent = 0, read = 0
+  const send = n => {
+    for (let i = 0; i < n; i++) {
+      s.receive({ method: 'item/agentMessage/delta', params: { turnId: 'turn', delta: String(sent++) } })
+    }
+  }
+  const consume = async n => {
+    for (let i = 0; i < n; i++) assert.equal((await s.next(undefined, Infinity)).event.params.delta, String(read++))
+    assert.equal(s.queue.length - s.head, sent - read)
+    if (s.head) assert.equal(s.queue[s.head - 1], undefined)
+  }
+  send(65536)
+  await consume(35000)
+  send(37000)
+  await consume(41900)
+  send(4000)
+  await consume(sent - read)
+  assert.equal(s.queue.length, 0)
+  send(3)
+  await consume(1)
+  s.close()
+  assert.equal(s.queue.length + s.head, 0)
+})
+
+test('history extension stays exact across short, long, ASCII and multilingual turns', () => {
+  for (const first of ['x', '中文'.repeat(80), 'a'.repeat(10000)]) {
+    const messages = []
+    let previous
+    for (const text of [first, 'x'.repeat(5000), '🎄'.repeat(1400) + '\ud800', 'ascii', '\0\\\"']) {
+      messages.push({ role: 'user', content: [{ type: 'text', text }] })
+      const stamp = historyStamp(messages, previous)
+      assert.deepEqual(stamp, historyStamp(messages))
+      assert.equal(stamp.digest, fingerprint(messages))
+      if (previous) {
+        messages[0].content[0].text = 'z'.repeat(first.length)
+        assert.equal(historyStamp(messages, previous), undefined)
+        messages[0].content[0].text = first
+      }
+      previous = stamp
+    }
+  }
+})
