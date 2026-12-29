@@ -37,6 +37,24 @@ function setup(t, mode = 'normal', timeout = 2000) {
   return { adapter, runtime, run }
 }
 
+test('picker filters the fallback cache while settings and prepared calls retain hidden models', async t => {
+  const { adapter, runtime } = setup(t)
+  runtime.visibility.save = () => {}
+  const before = await runtime.status(true)
+  const hidden = runtime.visibility.update({ action: 'set', provider: PROVIDER, id: model, visible: false })
+  assert.ok(hidden.ok)
+  const after = await runtime.status(false)
+  assert.deepEqual(after.modelDetails, before.modelDetails)
+  assert.deepEqual(after.modelVisibility.selected, { [PROVIDER]: ['gpt-other'] })
+  assert.equal((await adapter.prepareCall(PROVIDER, model)).model.id, model)
+  let attempts = 0
+  runtime.models = async () => { attempts++; throw Error('upstream unavailable') }
+  assert.deepEqual((await adapter.listModels()).map(entry => entry.id), ['gpt-other'])
+  runtime.visibility.update({ action: 'none' })
+  assert.deepEqual(await adapter.listModels(), [])
+  assert.equal(attempts, 1)
+})
+
 test('Pro plans accept a single weekly window in either slot and never mix limits from other snapshots', async t => {
   const { runtime } = setup(t, 'weekly')
   const weekly = await runtime.status(true)

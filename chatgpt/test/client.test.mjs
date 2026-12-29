@@ -546,6 +546,15 @@ test('the active DSH compression policy filters presets and warns without rewrit
   await second.expand('context')
   assert.equal(second.find('aria-label', '上下文窗口').props.value, '64000')
   assert.doesNotMatch(second.text(), /不足以满足/)
+  const checkpoint = { ...contextSettings, compaction: { headroom: 4096, ratio: 0.9, retain: 0, summaryRoom: 21846 } }
+  const third = await mount(t, route => route === 'network'
+    ? { ok: true, mode: 'inherit', contextSettings: checkpoint } : { ok: true, models: [] })
+  await third.expand('context')
+  const options = third.find('aria-label', '上下文窗口')
+  assert.ok(!third.find('value', '200000', options))
+  assert.ok(third.find('value', '256000', options))
+  assert.match(third.text(), /摘要至少需留出 21,846/)
+  assert.equal(third.find('aria-label', '自定义上下文窗口').props.value, '64000')
 })
 
 test('quick switch reports progress and failure in place, then offers the next eligible node', async t => {

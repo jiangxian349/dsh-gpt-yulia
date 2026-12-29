@@ -44,8 +44,11 @@ ctx.provide('tokenMeter', {
 ctx.provide('sessions', {})
 ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
 const host = await ctx.plugin(LlmRuntime)
-const compaction = await ctx.plugin(BasicCompactionEngine, { auto: offline })
 const provider = plugin.PROVIDER
+const compaction = await ctx.plugin(BasicCompactionEngine, {
+  auto: offline,
+  ...(offline ? { modelPolicies: [{ provider, model: 'gpt-other', thresholdRatio: 0.9, headroomTokens: 4096, maxTokens: 65536 }] } : {}),
+})
 const llm = ctx.get('llm')
 if (offline) copyFileSync(new URL('../../dsh-gpt-yulia.local.example.json', import.meta.url), settingsFile, constants.COPYFILE_EXCL)
 try {
@@ -79,8 +82,23 @@ try {
           const small = await post(network, { action: 'context', contextWindow: 64000 })
           const smallWindow = (await small.json()).contextSettings
           assert.equal(smallWindow.advertised, 64000)
-          assert.ok(smallWindow.compaction.headroom > 64000)
-          await assert.rejects(pressure(), /pressure budget/)
+          const { headroom, retain } = smallWindow.compaction
+          assert.equal(headroom, engine.config.headroomTokens)
+          if (engine.config.retainTail === false) assert.equal(retain, 0)
+          if (headroom >= 64000) await assert.rejects(pressure(), /pressure budget/)
+          else {
+            assert.equal(await pressure(), null)
+            await post(network, { action: 'context', contextWindow: headroom })
+            await assert.rejects(pressure(), /pressure budget/)
+            await post(network, { action: 'context', contextWindow: 64000 })
+          }
+          const other = smallWindow.byModel['gpt-other'].compaction
+          if (engine.config.retainTail === false) {
+            assert.equal(other.summaryRoom, 21846)
+            await assert.rejects(engine.compactPressure({ session: { seq: 0 } },
+              { config: { provider, model: 'gpt-other' } }, AbortSignal.timeout(3000), false), /minSummaryTokens/)
+            console.log('PASS DSH same-model summary margin rejects the conflicting custom policy')
+          }
           console.log('PASS real DSH pressure policy detected for custom 64K, default and 512K accepted')
           const send = async handle => {
             const assembler = new BlockAssembler()
@@ -186,10 +204,10 @@ try {
       if (offline) {
         const { ptcCheck } = await import('./dsh-ptc.mjs')
         const history = [{ role: 'user', content: [{ type: 'text', text: 'tool' }] }]
-        await ptcCheck(ctx, libraries, (definitions, call, text) => {
+        await ptcCheck(ctx, libraries, (definitions, system, call, text) => {
           if (call) history.push(createAssistantMessage({ source: { provider, model }, content: [call] }),
             createToolResultMessage({ callId: call.id, isError: false, content: [{ type: 'text', text }] }))
-          return turn(history, definitions, 'ptc')
+          return turn([system, ...history], definitions, 'ptc')
         })
         const pending = await turn(history.slice(0, 1), tools, 'reload-pending')
         assert.equal(pending.finish.kind, 'tool-calls')

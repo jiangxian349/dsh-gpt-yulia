@@ -1,4 +1,5 @@
-import { settings, launchSpec } from './deployment.js'
+import { settings, launchSpec, saveModelVisibility } from './deployment.js'
+import { ModelVisibility } from './model-visibility.js'
 import { ProxyManager } from './proxy/manager.js'
 import { AppServer, cancellable, describe, failure } from './rpc.js'
 import { engine } from './native.js'
@@ -88,6 +89,13 @@ export class Runtime {
     this.ctx = ctx
     this.config = config
     this.launch = launch
+    this.visibility = new ModelVisibility({
+      initial: config.visibleModels,
+      catalog: () => new Map([[PROVIDER, [...(this.catalog?.keys() ?? [])]]]),
+      save: selected => saveModelVisibility(this.config.file, selected),
+      notify: () => this.notifyCatalog(),
+      stopped: () => this.stopped,
+    })
     this.proxy = new ProxyManager({
       getProxyConfig: () => this.config.proxy,
       getDoctorConfig: () => ({ clash: this.config.proxy.clash || {} }),
@@ -291,6 +299,10 @@ export class Runtime {
     })
   }
 
+  notifyCatalog() {
+    try { this.ctx.emit?.('llm/models-updated', PROVIDER) } catch { /* host may be unloading */ }
+  }
+
   async fetchModels(rpc, epoch, signal, deadline) {
     const catalog = new Map()
     const seen = new Set()
@@ -312,10 +324,15 @@ export class Runtime {
     const hints = await modelWindows(this.modelCache, catalog)
     this.assertAccount(epoch, rpc)
     signal.throwIfAborted()
+    const previous = this.catalog
     this.windowHints = hints
     this.catalog = catalog
     this.events.note('models.loaded', { count: catalog.size })
     this.expires = Date.now() + MODEL_TTL
+    if (previous && (previous.size !== catalog.size || [...catalog].some(([id, model]) => {
+      const old = previous.get(id)
+      return !old || old.displayName !== model.displayName || old.isDefault !== model.isDefault
+    }))) this.notifyCatalog()
     return catalog
   }
 
@@ -520,7 +537,7 @@ export class Runtime {
 
   withDiagnostics(data) {
     const current = this.diagnostics()
-    return { ...data, ...current, network: current.route.actual,
+    return { ...data, ...current, modelVisibility: this.visibility.snapshot(), network: current.route.actual,
       warning: [current.route.warning, data.warning].filter(Boolean).join(' ') }
   }
 
@@ -771,7 +788,7 @@ export class Runtime {
           }
           if (state.epoch != null) this.assertAccount(state.epoch)
           signal?.throwIfAborted()
-          // The host dispatches agent/request-error. Repair the transport,
+          // DSH owns the provider retry policy. Repair the transport,
           // then return the original failure instead of multiplying retries.
           if (typeof this.ctx.get?.('llm')?.providerRetryPolicy === 'function') {
             trace.step('turn.retryByHost', { code })
@@ -887,13 +904,17 @@ export function createAdapter(runtime) {
       return imageTarget(image)
     },
     async listModels() {
+      if (runtime.visibility.hidden(PROVIDER)) return []
+      let catalog
       try {
-        const catalog = await runtime.models()
-        return [...catalog.values()].sort((a, b) => Number(b.isDefault) - Number(a.isDefault)).map(modelInfo)
+        catalog = await runtime.models()
       } catch (error) {
         runtime.ctx.logger?.warn?.('[dsh-gpt-yulia] ' + describe(error).message)
-        return [...(runtime.catalog?.values() ?? [])].map(modelInfo)
+        catalog = runtime.catalog
       }
+      return [...(catalog?.values() ?? [])]
+        .filter(model => runtime.visibility.allows(PROVIDER, model.model || model.id))
+        .sort((a, b) => Number(b.isDefault) - Number(a.isDefault)).map(modelInfo)
     },
     async resolveModel(provider, model, signal) {
       return (await resolve(provider, model, signal)).info
@@ -912,6 +933,7 @@ export function apply(ctx) {
     const runtime = new Runtime(ctx)
     const unregister = ctx.llm.registerAdapter([PROVIDER], createAdapter(runtime))
     const removeLogs = ctx.connection?.fetch?.register(logRoute(runtime))
+    const removeVisibility = ctx.connection?.fetch?.register(runtime.visibility.route('/api/dsh-gpt-yulia/models/visibility'))
     const removeNetwork = ctx.connection?.fetch?.register({
       path: '/api/dsh-gpt-yulia/network', methods: ['POST'], requestBody: 'buffered',
       async fetch(request) {
@@ -942,7 +964,7 @@ export function apply(ctx) {
     })
     return async () => {
       unregister()
-      await Promise.all([remove?.(), removeNetwork?.(), removeLogs?.(), runtime.close()])
+      await Promise.all([remove?.(), removeNetwork?.(), removeLogs?.(), removeVisibility?.(), runtime.close()])
     }
   })
 }

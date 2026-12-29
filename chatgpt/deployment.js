@@ -35,6 +35,7 @@ export function settings(env = process.env) {
   return {
     file, binary: env.DSH_GPT_CODEX_BIN || cfg.codexBinary || '',
     proxy,
+    visibleModels: cfg.visibleModels,
     maxThreads: cfg.maxThreads ?? 12,
     queueTimeoutMs: cfg.queueTimeoutMs ?? 0,
     autoRepair: cfg.autoRepair !== false,
@@ -61,6 +62,10 @@ export function saveProxy(file, proxy, policy = {}) {
   saveSettings(file, { proxy, ...policy })
 }
 
+export function saveModelVisibility(file, visibleModels) {
+  saveSettings(file, { visibleModels })
+}
+
 export function saveContextWindow(file, value) {
   // JSON serialization drops undefined keys when returning to automatic.
   saveSettings(file, { contextWindow: value ?? undefined, contextWindowMode: value == null ? undefined : 'manual' })
@@ -73,7 +78,17 @@ function saveSettings(file, patch) {
   const temp = file + '.' + randomUUID() + '.tmp'
   try {
     writeFileSync(temp, JSON.stringify({ ...cfg, ...patch }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
-    renameSync(temp, file)
+    // Windows readers can briefly deny replacement. Keep the original file
+    // intact and reuse the fully written sibling for every retry.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(temp, file)
+        break
+      } catch (error) {
+        if (attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8 * 2 ** attempt)
+      }
+    }
   } catch (error) {
     try { unlinkSync(temp) } catch { /* nothing written */ }
     throw error

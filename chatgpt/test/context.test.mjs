@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MAX_WINDOW, contextLimits, historyWindow, modelWindows } from '../context.js'
-import { settings } from '../deployment.js'
+import { saveProxy, settings } from '../deployment.js'
 import { createAdapter, PROVIDER, Runtime } from '../index.js'
 import { networkControl } from '../network.js'
 
@@ -43,6 +44,54 @@ function fixture(t, initial = {}) {
   }
   return { file, modelCache, rt, adapter, reload, save, resolve, run, read: () => JSON.parse(readFileSync(file, 'utf8')) }
 }
+
+test('model choices, proxy and window edits share the same local file without losing entries', async t => {
+  const { adapter, rt, file, save, read, reload } = fixture(t, { custom: true })
+  await adapter.listModels()
+  assert.equal(rt.visibility.update({ action: 'set', provider: PROVIDER, id: model, visible: false }).ok, true)
+  saveProxy(file, { mode: 'direct' })
+  assert.equal((await save(256000)).ok, true)
+  assert.deepEqual(reload().visibleModels, { [PROVIDER]: ['gpt-other'] })
+  assert.equal(rt.visibility.update({ action: 'all' }).ok, true)
+  assert.deepEqual(read(), { custom: true, proxy: { mode: 'direct' }, ...manual(256000) })
+})
+
+test('brief locks retry the same atomic replacement and lasting locks preserve settings', t => {
+  const { file, read } = fixture(t, { custom: true })
+  const rename = fs.renameSync
+  let attempts = 0, temp
+  const lock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to !== file) return rename(from, to)
+    temp ??= from
+    assert.equal(from, temp)
+    const code = ['EPERM', 'EACCES', 'EBUSY'][attempts++]
+    if (code) throw Object.assign(new Error('locked'), { code })
+    return rename(from, to)
+  })
+  syncBuiltinESMExports()
+  try {
+    saveProxy(file, { mode: 'direct' })
+    assert.equal(attempts, 4)
+    const saved = { custom: true, proxy: { mode: 'direct' } }
+    assert.deepEqual(read(), saved)
+    for (const [code, expected] of [['EBUSY', 5], ['ENOENT', 1]]) {
+      attempts = 0
+      lock.mock.mockImplementation((from, to) => {
+        if (to !== file) return rename(from, to)
+        temp = from
+        attempts++
+        throw Object.assign(new Error(code), { code })
+      })
+      assert.throws(() => saveProxy(file, { mode: 'inherit' }), { code })
+      assert.equal(attempts, expected)
+      assert.equal(fs.existsSync(temp), false)
+      assert.deepEqual(read(), saved)
+    }
+  } finally {
+    lock.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
 
 test('a prepared request keeps its window in both directions and cannot overwrite a newer measurement', async t => {
   const { adapter, rt, save, run, resolve } = fixture(t, manual(512000))
@@ -327,6 +376,18 @@ test('compaction hints follow the installed host and exact provider/model overri
   assert.deepEqual(byModel[model].compaction, { headroom: 65536, ratio: 0.8, fraction: 0.16 })
   assert.deepEqual(byModel['gpt-other'].compaction, { headroom: 4096, ratio: 0.8, retain: 1000 })
   assert.deepEqual(config, saved)
+  config.retainTail = false
+  config.modelPolicies[1].retainTail = true
+  const checkpoint = rt.contextSettings().byModel
+  assert.deepEqual(checkpoint[model].compaction, { headroom: 65536, ratio: 0.8, retain: 0 })
+  assert.deepEqual(checkpoint['gpt-other'].compaction, { headroom: 4096, ratio: 0.8, retain: 1000 })
+  config.minSummaryTokens = 16384
+  assert.equal(rt.contextSettings().byModel[model].compaction.summaryRoom, undefined)
+  assert.equal(rt.contextSettings().byModel['gpt-other'].compaction.summaryRoom, 21846)
+  config.modelPolicies[1].minSummaryTokens = 100000
+  assert.equal(rt.contextSettings().byModel['gpt-other'].compaction.summaryRoom, 132768)
+  config.modelPolicies[1].summarizationProvider = 'separate'
+  assert.equal(rt.contextSettings().byModel['gpt-other'].compaction.summaryRoom, undefined)
   config.auto = false
   assert.equal(rt.contextSettings().compaction, undefined)
 })

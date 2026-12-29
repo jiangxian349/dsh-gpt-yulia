@@ -63,6 +63,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     const key = 't' + ++count
     assert.equal(p.baseInstructions, '')
     assert.equal(typeof p.developerInstructions, 'string')
+    if (p.dynamicTools?.[0]?.name === 'run_code') {
+      assert.match(p.developerInstructions, /Double n/)
+      assert.ok(p.dynamicTools[0].inputSchema.required.includes('description'))
+      assert.ok(p.dynamicTools[0].inputSchema.required.includes('code'))
+    }
     sessions.set(key, { ...p, history: [] })
     reply({ thread: { id: key }, model: p.model, modelProvider: p.modelProvider, isolatedDynamicTools: mode !== 'old' })
   } else if (method === 'thread/inject_items') {
@@ -135,7 +140,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         buffer += JSON.stringify({ method: 'item/tool/call', id: req, params: {
           threadId, turnId, callId: mode === 'duplicate' ? 'same' : 'c' + req, tool: session.dynamicTools[0].name,
           arguments: session.dynamicTools[0].name === 'run_code'
-            ? { code: 'return await tools.double({ n: 461 })' } : { i: mode === 'duplicate' ? 0 : i },
+            ? { code: 'inspect(await tools.double({ n: 461 }))', description: 'Double the test number' } : { i: mode === 'duplicate' ? 0 : i },
         } }) + '\n'
       }
       process.stdout.write(buffer)

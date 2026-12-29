@@ -1048,6 +1048,7 @@ window.__ModuleLoader__.load({
         if (!compaction) return true
         const threshold = Math.floor(Math.min(n * compaction.ratio, n - compaction.headroom))
         return threshold > (compaction.retain ?? Math.floor(n * compaction.fraction))
+          && n - threshold >= (compaction.summaryRoom ?? 0)
       }
       const limit = catalogMaximum ?? 10_000_000
       const presets = [64000, 128000, 200000, 256000, 272000, 400000, 500000, 512000, 800000]
@@ -1085,7 +1086,9 @@ window.__ModuleLoader__.load({
       let tip = ''
       if (invalid) tip = '请输入 1 至 ' + grouped(limit) + ' 之间的整数，可使用 K 或 M。'
       else if ((value || advertised) && !fits(Math.min(value ?? advertised, maximum ?? limit))) {
-        tip = '当前窗口不足以满足 DSH 自动压缩策略（预留 ' + formatTokens(compaction.headroom) + '）。请增大窗口或调整 DSH 压缩设置。'
+        const detail = compaction.summaryRoom ? '摘要至少需留出 ' + formatTokens(compaction.summaryRoom)
+          : '预留 ' + formatTokens(compaction.headroom)
+        tip = '当前窗口不足以满足 DSH 自动压缩策略（' + detail + '）。请增大窗口或调整 DSH 压缩设置。'
       }
       else if (choice === 'ceiling') tip = '旧配置只限制 DSH 上限。选择预设或自定义并保存后，Codex 会同步调整。'
       else if (overLimit) {
@@ -1401,7 +1404,7 @@ window.__ModuleLoader__.load({
 
     // The settings slot is at the root. Follow the main composer's own
     // directory, including switches made before the first turn or via /model.
-    const mainSession = state => Object.values(state.byId).find(s => s.retainedBy?.mainView > 0)?.id
+    const mainSession = state => Object.values(state?.byId ?? {}).find(s => s.retainedBy?.mainView > 0)?.id
     const noSession = () => undefined
     function useSelectedModel(useSessions = noSession, directories) {
       const sessionId = useSessions(mainSession)
@@ -1417,13 +1420,112 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(listener => store?.subscribe(listener) ?? (() => {}), read, read)
     }
 
+    // Serialize writes across panel mounts. Replay pending clicks over the last
+    // acknowledgement so a slow response cannot undo a newer selection.
+    const modelListeners = new Set()
+    let modelState = { saved: null, pending: [], error: '' }
+    const modelSnapshot = () => modelState
+    const subscribeModels = fn => { modelListeners.add(fn); return () => modelListeners.delete(fn) }
+    function publishModels(patch) {
+      modelState = { ...modelState, ...patch }
+      for (const fn of modelListeners) fn()
+    }
+    function editModels(edit) {
+      const idle = !modelState.pending.length
+      publishModels({ pending: [...modelState.pending, edit], ...(idle ? { error: '' } : {}) })
+      if (idle) void saveModels()
+    }
+    const requestModels = edit => post('models/visibility', edit)
+    function selectionMatches(edit, selected) {
+      if (edit.action === 'set') {
+        const ids = Object.hasOwn(selected, edit.provider) ? selected[edit.provider] : null
+        return (ids?.includes(edit.id) ?? true) === edit.visible
+      }
+      const lists = Object.values(selected)
+      return edit.action === 'all' ? !lists.length : lists.length > 0 && lists.every(ids => !ids.length)
+    }
+    async function saveModels() {
+      while (modelState.pending.length) {
+        const edit = modelState.pending[0]
+        let patch
+        try {
+          const res = await requestModels(edit)
+          if (!res?.ok || !res.modelVisibility) throw new Error(res?.error || '请热重载插件后重试。')
+          patch = { saved: res.modelVisibility }
+        } catch (error) {
+          const message = edit.action === 'read' ? '读取模型选择失败。' : '模型选择保存失败，请刷新确认。'
+          patch = { error: message + (error?.message || '') }
+          if (edit.action !== 'read') {
+            // A lost acknowledgement can still mean the write succeeded.
+            const latest = await requestModels({ action: 'read' }).catch(() => null)
+            if (latest?.ok && latest.modelVisibility) {
+              patch.saved = latest.modelVisibility
+              if (selectionMatches(edit, patch.saved.selected)) delete patch.error
+            }
+          }
+        }
+        publishModels({ ...patch, pending: modelState.pending.slice(1) })
+      }
+    }
+
+    const modelProvider = model => model.provider ?? 'chatgpt-yulia'
+    function useModelVisibility(models, remote) {
+      const { saved, pending, error } = React.useSyncExternalStore(subscribeModels, modelSnapshot, modelSnapshot)
+      const current = remote && (!saved || remote.revision >= saved.revision) ? remote : saved
+      const allowed = new Map(Object.entries(current?.selected ?? {}).map(([key, ids]) => [key, new Set(ids)]))
+      const checked = model => {
+        const provider = modelProvider(model)
+        let shown = allowed.get(provider)?.has(model.id) ?? true
+        for (const edit of pending) {
+          if (edit.action === 'all' || edit.action === 'none') shown = edit.action === 'all'
+          else if (edit.action === 'set' && edit.provider === provider && edit.id === model.id) shown = edit.visible
+        }
+        return shown
+      }
+      const count = models.filter(checked).length
+      return {
+        count, checked, error, saving: pending.some(edit => edit.action !== 'read'), ready: !!current,
+        summary: count === models.length ? models.length + ' 个模型' : '显示 ' + count + '/' + models.length + ' 个模型',
+      }
+    }
+
+    function ModelActions({ visibility }) {
+      // Only read separately if the expanded panel lacks selection data.
+      React.useEffect(() => {
+        if (!visibility.ready && !modelState.pending.length && !modelState.error) editModels({ action: 'read' })
+      }, [visibility.ready])
+      const button = (action, text) => h('button', {
+        type: 'button', className: 'dsh-gpt-btn', style: miniButton,
+        key: action, title: action === 'all' ? '自动显示现有模型和以后新增的模型' : '仅从菜单中隐藏，保留当前对话',
+        disabled: !visibility.ready, onClick: () => editModels({ action }),
+      }, text)
+      return h('div', null,
+        h('div', { className: 'yg-model-actions' },
+          h('span', { role: 'status' }, !visibility.ready
+            ? visibility.error ? '模型菜单设置不可用' : '正在读取模型菜单设置…'
+            : visibility.saving ? '正在保存…'
+            : visibility.count === 0 ? '已全部隐藏，重新勾选即可恢复。' : '勾选后显示在 DSH 模型菜单，自动保存。'),
+          !visibility.ready && visibility.error
+            ? h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => editModels({ action: 'read' }) }, '重试')
+            : [button('all', '全选'), button('none', '清空')]),
+        visibility.error && h(NoticeBox, { notice: { kind: 'error', text: visibility.error } }))
+    }
+
     const effortLabels = { xhigh: 'Extra', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', none: 'None' }
-    function ModelRow({ model, active }) {
-      return h('div', { className: 'yg-model' },
-        h('div', null,
-          h('strong', null, model.name),
-          active && h('span', { 'data-current-model': model.id }, '当前'),
-          model.id !== model.name && h('div', { className: 'yg-model-id' }, model.id)),
+    function ModelRow({ model, active, visibility, multiple }) {
+      const checked = visibility.checked(model)
+      const provider = modelProvider(model)
+      const label = multiple ? (model.providerName || provider) + ' · ' + model.name : model.name
+      return h('div', { className: 'yg-model', 'data-hidden': !checked || undefined },
+        h('label', { className: 'yg-model-choice' },
+          h('input', { type: 'checkbox', checked, disabled: !visibility.ready,
+            'aria-label': '在模型菜单中显示 ' + label,
+            onChange: e => editModels({ action: 'set', provider, id: model.id, visible: e.target.checked }) }),
+          h('span', null,
+            h('strong', null, model.name),
+            active && h('span', { 'data-current-model': model.id }, checked ? '当前' : '当前 · 已隐藏'),
+            (multiple || model.id !== model.name) && h('span', { className: 'yg-model-id', style: { display: 'block' } },
+              (multiple ? (model.providerName || provider) + ' · ' : '') + model.id))),
         h('div', { className: 'yg-effort' }, model.efforts?.length ? model.efforts.map(effort => {
           const isDefault = effort === model.defaultEffort
           const label = Object.hasOwn(effortLabels, effort) ? effortLabels[effort] : effort
@@ -1437,8 +1539,9 @@ window.__ModuleLoader__.load({
       const selectedModel = useSelectedModel(useSessions, directories)
       const models = data?.modelDetails ?? (data?.models || []).map(name => ({ name, id: name }))
       const selected = selectedModel && models.find(m => m.id === selectedModel)
+      const visibility = useModelVisibility(models, data?.modelVisibility)
       const summary = !data ? busy ? '正在读取 · Codex' : '未能读取模型'
-        : models.length + ' 个模型 · ' + (selected ? '当前 ' + selected.name : '动态拉取 · Codex')
+        : visibility.summary + ' · ' + (selected ? '当前 ' + selected.name : '动态拉取 · Codex')
       return h(CollapsibleSection, {
         id: 'models', title: '模型列表', summary, summaryColor: error ? COLOR_ERR : undefined,
         action: h('button', { type: 'button', className: 'dsh-gpt-btn', onClick: () => refresh(true),
@@ -1446,8 +1549,8 @@ window.__ModuleLoader__.load({
       }, () => h('div', { className: 'yg-models' },
         error && h(NoticeBox, { notice: { kind: 'error', text: error } }),
         models.length
-          ? h('div', null, h('div', { className: 'yg-caption' }, '请在对话的模型菜单中切换模型和思考强度。'),
-            models.map(model => h(ModelRow, { model, key: model.id, active: model === selected })))
+          ? h('div', null, h(ModelActions, { visibility }),
+            models.map(model => h(ModelRow, { model, key: model.id, active: model === selected, visibility })))
           : !error && h('div', { className: 'yg-caption' }, busy ? '正在读取模型…' : '暂无可用模型，请刷新模型。')))
     }
 
@@ -1701,6 +1804,13 @@ window.__ModuleLoader__.load({
 .dsh-gpt-panel .yg-pair > span:first-child, .dsh-gpt-panel .yg-caption,
 .dsh-gpt-panel .yg-model-id { color: var(--yg-dim) }
 .dsh-gpt-panel .yg-caption { margin-bottom: 7px }
+.dsh-gpt-panel .yg-model-actions { display: flex; align-items: center; gap: 6px; margin-bottom: 8px }
+.dsh-gpt-panel .yg-model-actions > span { flex: 1; min-width: 0; color: var(--yg-dim); overflow-wrap: anywhere }
+.dsh-gpt-panel .yg-model-actions button { flex: none; white-space: nowrap }
+.dsh-gpt-panel .yg-model-choice { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 158px; cursor: pointer; overflow-wrap: anywhere }
+.dsh-gpt-panel .yg-model-choice input { margin: 0; flex: none; width: 15px; height: 15px; cursor: pointer; accent-color: var(--yg-info) }
+.dsh-gpt-panel .yg-model-choice input:focus-visible { outline: 2px solid var(--yg-info); outline-offset: 3px }
+.dsh-gpt-panel .yg-model[data-hidden] strong, .dsh-gpt-panel .yg-model[data-hidden] .yg-effort { color: var(--yg-dim) }
 .dsh-gpt-panel .yg-model { padding: 10px 0; border-top: 1px solid var(--yg-line) }
 .dsh-gpt-panel .yg-model:last-child { padding-bottom: 0 }
 .dsh-gpt-panel .yg-model strong { font-size: 13px; font-weight: 600 }
@@ -1865,8 +1975,12 @@ window.__ModuleLoader__.load({
             inject: sessionId => ({ directory: directories.directoryFor(sessionId).store }),
           }, Badge))
         }
-        if (ctx.get?.('remote.session') === undefined) install(ctx)
-        else ctx.inject(['remote.session'], install)
+        // Scoped services use a colon in DSH 0.4. Keep the 0.3 alias as fallback.
+        const remote = ['remote:session', 'remote.session'].find(key => {
+          try { return ctx.get?.(key) !== undefined } catch { return false }
+        })
+        if (remote && ctx.inject) ctx.inject([remote], install)
+        else install(ctx)
       },
     }
   },

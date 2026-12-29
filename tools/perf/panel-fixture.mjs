@@ -53,7 +53,7 @@ export function fixture({count, scene, fixed}) {
     }
   }
   const status = () => error ? {ok:false,error:'连接检查超时，可切换节点或点击「诊断并修复」。',retryRoute:true} : {
-    ...snapshot(),planType:scene==='light'?'plus':'pro',modelDetails,models:modelDetails.map(m=>m.name),
+    ...snapshot(),modelVisibility:{revision:0,selected:{}},planType:scene==='light'?'plus':'pro',modelDetails,models:modelDetails.map(m=>m.name),
     network:'插件独享节点',warning:quota?'':'暂时无法获取订阅额度。',windows:!quota?[]:[
       ...(scene==='light'?[{remaining:34,minutes:300,resetsAt:stamp/1000+3840}]:[]),
       {remaining:73,minutes:10080,resetsAt:stamp/1000+367200},
@@ -120,7 +120,13 @@ export function fixture({count, scene, fixed}) {
   async function mount(){
     plugin.factory(()=>React).apply({
       effect:fn=>{cleanup=fn()},
-      get:key=>key==='modelDirectories'?{directoryFor:()=>({store:dir})}:undefined,
+      get(key) {
+        if (key === 'modelDirectories') return {directoryFor:()=>({store:dir})}
+        if (scene === 'models-current' && key === 'remote:session') return {}
+        if (scene === 'models-legacy' && key === 'remote:session') throw Error('legacy service key')
+        if (scene === 'models-legacy' && key === 'remote.session') return {}
+      },
+      inject([key], install) { window.bench.injected = key; install(this) },
       slots:{inject:(_id,fn)=>fn(),register:(meta,value)=>{if(meta.name==='settings.section')Panel=value}},
     })
     root=renderer.createRoot(el)
@@ -157,6 +163,6 @@ export function fixture({count, scene, fixed}) {
     }
     return {searchMs,modelMs}
   }
-  window.bench={mount,exercise,expand,after,log,button,search,toggle,waitFor,mock,
+  window.bench={models:modelDetails,mount,exercise,expand,after,log,button,search,toggle,waitFor,mock,
     unmount(){dom.flushSync(()=>root.unmount());cleanup?.();if(listeners.size)throw Error('store subscription leak')}}
 }

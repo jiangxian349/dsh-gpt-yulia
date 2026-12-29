@@ -74,8 +74,20 @@ export function compactionHint(config, provider, model) {
   const retain = policy?.retainTokens ?? (policy?.retainRatio == null ? config.retainTokens : undefined)
   const fraction = policy?.retainRatio ?? config.retainRatio
   if (!Number.isSafeInteger(headroom) || headroom < 0 || !(ratio > 0 && ratio <= 1)) return
-  if (Number.isSafeInteger(retain) && retain >= 0) return { headroom, ratio, retain }
-  if (Number.isFinite(fraction) && fraction >= 0 && fraction < ratio) return { headroom, ratio, fraction }
+  const hint = { headroom, ratio }
+  // DSH 0.4 fits a same-model summary into the remaining room, keeping
+  // one quarter of the room (at most 32768 tokens) as an estimate margin.
+  const minimum = policy?.minSummaryTokens ?? config.minSummaryTokens
+  if (!(policy?.summarizationProvider ?? config.summarizationProvider) &&
+      Number.isSafeInteger(minimum) && minimum > 0) {
+    const room = minimum + Math.min(32768, Math.ceil(minimum / 3))
+    if (room > headroom) hint.summaryRoom = room
+  }
+  // DSH 0.4 defaults to a checkpoint without a retained tail. Older
+  // hosts omit this switch and always retain the configured tail.
+  if ((policy?.retainTail ?? config.retainTail) === false) return { ...hint, retain: 0 }
+  if (Number.isSafeInteger(retain) && retain >= 0) return { ...hint, retain }
+  if (Number.isFinite(fraction) && fraction >= 0 && fraction < ratio) return { ...hint, fraction }
 }
 
 // Approximation only. Count CJK separately from ASCII and never cut bytes out

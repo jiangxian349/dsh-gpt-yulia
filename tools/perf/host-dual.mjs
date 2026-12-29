@@ -79,8 +79,11 @@ plugins.g.Runtime.prototype.open = function () {
   })
   return open.call(this)
 }
-const { load, close } = await hostLibraries()
+const libraries = await hostLibraries()
+const { load, close } = libraries
 const { Context } = await load('cordis')
+const { ModelController } = await load('dsh-api-settings-controller')
+const { AuxiliaryModel } = await load('dsh-auxiliary-model')
 const { TokenMeter } = await load('dsh-token-meter')
 const { LlmRuntime, BlockAssembler, createAssistantMessage, createToolResultMessage } = await load('dsh-llm')
 const ctx = new Context(),
@@ -108,15 +111,34 @@ ctx.provide('sessions', {})
 ctx.provide('sessionProjections', { register: async () => ({ stateOf: () => null }) })
 const runtime = await ctx.plugin(LlmRuntime)
 const llm = ctx.get('llm')
+const primary = { provider: providers.g, model: 'gpt-test' }
+ctx.provide('agentDefaultModel', { currentSelection: () => primary })
+const auxiliary = await ctx.plugin(AuxiliaryModel, {
+  model: 'automatic', candidates: [primary, { provider: providers.a, model: 'gemini-4-neon' }],
+})
+async function checkMenu(hidden) {
+  const catalog = await ModelController.prototype.catalog.call({ ctx })
+  assert.deepEqual(catalog.failures, [])
+  assert.deepEqual(catalog.default, primary)
+  const group = (k) => catalog.groups.find(item => item.id === providers[k])
+  assert.equal(group('g').models.some(item => item.id === primary.model), !hidden)
+  assert.ok(group('g').models.some(item => item.id === 'gpt-other'))
+  assert.equal(!!group('a'), !hidden)
+  assert.equal(catalog.routableProviders.includes(providers.a), !hidden)
+  assert.deepEqual(catalog.auxiliaryAutomatic, hidden ? 'primary' : primary)
+}
 const rejected = (e) => faults.push(String(e))
 process.on('unhandledRejection', rejected)
-async function mount(key) {
+const updates = []
+ctx.on('llm/models-updated', provider => { updates.push(provider) })
+async function mount(key, hidden = false) {
   const install = await ctx.plugin(plugins[key])
   observe('scope', install)
   live.set(key, install)
   await wait(0)
   const models = await llm.listModels(providers[key])
-  assert.ok(models.length > 0 && models.every((m) => m.provider === providers[key]), 'catalog ' + key)
+  if (hidden) assert.deepEqual(models, [])
+  else assert.ok(models.length > 0 && models.every((m) => m.provider === providers[key]), 'catalog ' + key)
   check()
 }
 async function dispose(key) {
@@ -127,7 +149,7 @@ async function dispose(key) {
   check()
 }
 function check() {
-  for (const name of ['status', 'network', 'logs'])
+  for (const name of ['status', 'network', 'logs', 'models/visibility'])
     assert.equal(registry.has('/api/dsh-gpt-yulia/' + name), live.has('g'), name)
   for (const url of [
     '/api/agy-subscription/status',
@@ -135,6 +157,7 @@ function check() {
     '/api/agy-doctor/logs',
     '/api/agy-doctor/check',
     '/api/agy-doctor/providers',
+    '/api/agy-doctor/models/visibility',
   ])
     assert.equal(registry.has(url), live.has('a'), url)
   for (const name of ['antigravity_doctor', 'gemini_quota']) assert.equal(cli.has(name), live.has('a'), name)
@@ -176,6 +199,51 @@ async function simple(k, sessionId) {
   if (k === 'g') assert.equal(text, 'answer')
   else assert.match(text, /mock answer for session/)
 }
+async function visibility(k, action, visible) {
+  const route = registry.get((k === 'g' ? '/api/dsh-gpt-yulia' : '/api/agy-doctor') + '/models/visibility')
+  const provider = providers[k]
+  const response = await route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action, provider, id: m[k], visible }),
+  }))
+  const result = await response.json()
+  assert.equal(result.ok, true, result.error)
+  return result.modelVisibility.selected[provider]
+}
+async function checkHidden(k) {
+  const provider = providers[k]
+  const before = await llm.listModels(provider)
+  assert.ok(before.some(entry => entry.id === m[k]))
+  const count = updates.filter(key => key === provider).length
+  await visibility(k, 'set', false)
+  assert.equal(updates.filter(key => key === provider).length, count + 1)
+  assert.equal(await llm.isModelInCatalog(provider, m[k]), false)
+  assert.deepEqual(await llm.listModels(provider), before.filter(entry => entry.id !== m[k]))
+  assert.equal((await visibility(k, 'read')).includes(m[k]), false)
+}
+async function checkAcpPtc() {
+  const { withPtcTool } = await import('../../chatgpt/test/dsh-ptc.mjs')
+  await withPtcTool(new Context(), libraries, async ({ tools, system }) => {
+    const history = [system, msg('KW_DSH_PTC KW_TOOL:run_code')]
+    const send = () => turn('a', 'acp-ptc', history, tools)
+    const first = await send()
+    assert.equal(first.finish.kind, 'tool-calls')
+    const call = first.blocks().find(block => block.type === 'tool-call')
+    assert.equal(call.name, 'run_code')
+    assert.deepEqual(JSON.parse(call.arguments), {
+      code: 'inspect(await tools.double({ n: 461 }))', description: 'Double the test number',
+    })
+    history.push(
+      createAssistantMessage({ source: { provider: providers.a, model: m.a }, content: first.blocks() }),
+      createToolResultMessage({ callId: call.id, isError: false, content: [{ type: 'text', text: 'ptc-922' }] }),
+    )
+    const last = await send()
+    assert.equal(last.finish.kind, 'stop')
+    assert.ok(last.blocks().some(block => block.type === 'text' && block.text.includes('ptc-922')))
+  })
+  console.log('PASS DSH PTC schema and tools:sdk via ACP MCP tool exchange')
+}
+
 async function toolsInParallel(sessionId) {
   const start = { a: msg('KW_TOOL:echo'), g: msg('tool') }
   const [a, g] = await Promise.all(['a', 'g'].map((k) => turn(k, sessionId, [start[k]], echo)))
@@ -205,7 +273,17 @@ async function toolsInParallel(sessionId) {
       k + ' mixed tool reply ' + answer.slice(0, 120),
     )
   }
+  await checkMenu(false)
+  await Promise.all([checkHidden('g'), checkHidden('a')])
+  await checkMenu(true)
   await Promise.all([complete('g', g), complete('a', a)])
+  for (const k of ['g', 'a']) {
+    await visibility(k, 'set', true)
+    assert.equal(await llm.isModelInCatalog(providers[k], m[k]), true)
+    await visibility(k, 'all')
+  }
+  await checkMenu(false)
+  console.log('PASS DSH picker + auxiliary catalogs, update events and pending tools for both hidden models')
 }
 async function checkLogs(k, pending = false) {
   const route = registry.get(k === 'g' ? '/api/dsh-gpt-yulia/logs' : '/api/agy-doctor/logs')
@@ -283,6 +361,7 @@ try {
     const order = i % 2 ? ['a', 'g'] : ['g', 'a']
     for (const k of order) await mount(k)
     await checkAliases()
+    if (i === 0) await checkAcpPtc()
     console.log('PASS registered', order.join(','), 'routes', registry.size, 'tools', cli.size)
     await Promise.all(order.map((k) => simple(k, 'same-id-' + i)))
     console.log('PASS simultaneous replies with identical DSH session id')
@@ -291,9 +370,16 @@ try {
     console.log('PASS exports contain tool handoffs and results without session ids or payloads')
     console.log('PASS simultaneous echoed tool replies are isolated by provider')
     await hotWhileWaiting(order[1], order[0], 'parked-' + i)
-    await dispose(order[0])
+    const reload = order[0]
+    assert.deepEqual(await visibility(reload, 'none'), [])
+    assert.deepEqual(await llm.listModels(providers[reload]), [])
+    await dispose(reload)
     await simple(order[1], 'survivor-' + i)
-    await mount(order[0])
+    await mount(reload, true)
+    assert.deepEqual(await visibility(reload, 'read'), [])
+    assert.equal(await visibility(reload, 'all'), undefined)
+    assert.equal(await llm.isModelInCatalog(providers[reload], m[reload]), true)
+    console.log('PASS empty selection persisted across hot reload and restored', reload)
     await Promise.all(order.map((k) => simple(k, 'after-reload-' + i)))
     console.log('PASS survivor reply and both providers after hot reload', order[0])
     for (const k of order.reverse()) await dispose(k)
@@ -321,6 +407,7 @@ try {
   console.log('PASS no unhandled rejections, unchanged isolated configurations')
 } finally {
   for (const handle of live.values()) await handle.dispose()
+  await auxiliary.dispose()
   await runtime.dispose()
   close()
   process.off('unhandledRejection', rejected)
